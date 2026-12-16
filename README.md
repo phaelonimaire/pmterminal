@@ -76,7 +76,10 @@ nothing. Each test needs output only the far end could produce, such as arithmet
 
 ## Licence
 
-[TODO — decision pending, see PUBLISH-CHECKLIST.md]. libvterm is MIT. The libc changes carry
-kLIBC's licence. GNU nano, readline and ncurses keep their own licences (GPLv3, GPLv3, MIT-X11).
-The nano binary is built from the unmodified GNU nano 9.2 release tarball with
-`build/build-nano.sh`.
+pmterminal's own code (`src/`, `build/`, `tests/`, `docs/`) is under the
+**BSD 3-Clause licence**, copyright (c) 2026 phaelonimaire (see `LICENSE`).
+
+The files in `patches/` are changes to other projects and keep those projects' licences:
+readline (GPLv3), ncurses (MIT-X11), libvterm (MIT). The libc pty work keeps kLIBC's
+licence. GNU nano, built unmodified from the 9.2 release tarball with
+`build/build-nano.sh`, is GPLv3.
