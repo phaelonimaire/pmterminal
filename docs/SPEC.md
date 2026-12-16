@@ -1,4 +1,4 @@
-# M6 PM Terminal — UI feature specification
+# pmterminal — UI feature specification
 
 _2026-08-10. Reference model: xfce4-terminal. Rendering stays on PM/GPI codepage text for
 now (UTF-8/FreeType deliberately deferred — see STATUS.md); this spec is about terminal

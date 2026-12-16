@@ -2701,7 +2701,7 @@ static void view_set_title(TermView *v)
 static void view_about(TermView *v)
 {
     WinMessageBox(HWND_DESKTOP, v->hwndFrame,
-                  (PSZ)"M6 PM Terminal\n\n"
+                  (PSZ)"pmterminal\n\n"
                        "A native OS/2 Presentation Manager terminal, hosting programs\n"
                        "over a real pseudo-terminal implemented in kLIBC / LIBC Next.\n\n"
                        "VT engine: libvterm 0.3.3 (MIT).",
@@ -3925,7 +3925,7 @@ int main(void)
      * path is simply UNVALIDATED rather than disproved (tracker). Left visible
      * because that is the shape every earlier release was tested in. */
     hwndFrame = WinCreateStdWindow(HWND_DESKTOP, WS_VISIBLE, &fl, clsClient,
-                                   "M6 PM Terminal", 0L, 0, 0, &hwndClient);
+                                   "pmterminal", 0L, 0, 0, &hwndClient);
     /* Keep an 80-column client: the frame sizes its scroll bar from the system
      * value SV_CXVSCROLL and hangs it on the right edge [DOC-IBM pmv2base.txt:6889];
      * SV_CXVSCROLL = 22 (os2emx.h:7986). */

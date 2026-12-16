@@ -1,4 +1,4 @@
-/* Put a "PM Terminal" object on the desktop, so testing is a double-click.
+/* Put a "pmterminal" object on the desktop, so testing is a double-click.
  * Run once, from an OS/2 command prompt:  mkobject.cmd
  * PROGTYPE=PM matters -- os2term is a Presentation Manager program, and a
  * VIO/WINDOWABLEVIO object would start it in the wrong session type.
@@ -9,9 +9,9 @@ call SysLoadFuncs
 parse source . . me
 dir = filespec("drive", me) || filespec("path", me)
 
-rc = SysCreateObject("WPProgram", "PM Terminal", "<WP_DESKTOP>",,
+rc = SysCreateObject("WPProgram", "pmterminal", "<WP_DESKTOP>",,
                      "EXENAME=" || dir || "runterm.cmd;OBJECTID=<PMTERMINAL>;PROGTYPE=PM;", "U")
 if rc = 1 then
-   say "desktop object 'PM Terminal' created/updated"
+   say "desktop object 'pmterminal' created/updated"
 else
    say "SysCreateObject FAILED (rc=" || rc || ")"
