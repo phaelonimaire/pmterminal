@@ -1,0 +1,82 @@
+# pmterminal — a Presentation Manager terminal for OS/2, on a real pseudo-terminal
+
+**Status: preview. Not complete, and it has bugs.** It's published now rather than when it's
+perfect.
+
+pmterminal is a native PM terminal window. The shell inside it (bash, `cmd.exe`, `4os2`) runs
+on a **pseudo-terminal**, which OS/2 has never had. The pty is implemented inside kLIBC /
+LIBC Next and is offered upstream to bitwiseworks: see
+[bitwiseworks/libc PR — TODO link]. Because the shell has a real tty, line editing, job
+control, Ctrl+C to the whole pipeline, window resizing (`SIGWINCH`) and ncurses
+full-screen programs all work.
+
+## What works
+
+- bash, `cmd.exe`, `4os2`, and the OS/2 and Unix command-line tools, on a real tty
+- ncurses programs: GNU nano 9.2 was ported to test with (built in the binary zip).
+  Arrow and navigation keys need the patched `tinfo6.dll` (see *Runtime*).
+- xterm-class terminal emulation through [libvterm](https://www.leonerd.org.uk/code/libvterm/)
+  (alt-screen, SGR colour, OSC titles, application cursor keys)
+- scrollback, mouse selection, PM clipboard copy/paste (multi-kilobyte pastes are not
+  truncated), UTF-8 end to end with a per-line CP850 fallback
+- font zoom (Ctrl+plus/minus/0), colour schemes, a Preferences notebook, a choice of shell
+
+## Known problems
+
+- **Full-screen VIO programs** (`tedit`, other OS/2-native text-mode programs) **do not
+  render**. An earlier experimental build hosted them through VIO interception. Bringing that
+  into this terminal is the main missing piece.
+- `ssh` run inside the terminal echoes the password as you type it. The pty honours `ECHO`,
+  so the cause is still being found.
+- When a program exits, the prompt sometimes doesn't come back until the next key.
+- The key typed straight after Ctrl+C can be lost. Ctrl+C is not echoed as `^C`.
+- Typing `exit` leaves the window open. File > New Window closes immediately.
+- `posix_openpt()` is still a stub. Use `openpty()`.
+
+## Runtime (what the binary zip installs, and why)
+
+| file | goes to | why |
+|---|---|---|
+| `libcn0.dll` | `C:\usr\lib\` (**replaces** the system libc) | carries the pty. Stock libc has no `openpty`, so the terminal can't load against it. |
+| `readln8.dll`, `histor8.dll` | `C:\ptylib\` only | patched readline: typed-ahead or pasted characters were being dropped. Only bash under the terminal sees it, through `BEGINLIBPATH`. |
+| `tinfo6.dll` | `C:\usr\lib\` | ncurses fix: escape-sequence keys took a full second (`ESCDELAY`) on a pty. |
+| `os2term.exe`, `runterm.cmd` | anywhere | the terminal and its launcher |
+| `nano.exe` | anywhere on `PATH` | GNU nano 9.2, unmodified, built for OS/2 |
+
+**The patched libc must be the system libc.** Loading a second `libcn0.dll` with
+`LIBPATHSTRICT` + `BEGINLIBPATH` breaks `fork()`. Installing it over the live DLL needs an
+unlock utility, because the DLL is in use, and then a reboot. Don't install it from
+`CONFIG.SYS` (the boot hangs at `PMSHELL.EXE`) or from `STARTUP.CMD` (the DLL is already
+locked by then). The installer keeps the stock DLL as `libcn0.stock.dll`.
+
+**LIBC version:** the preview libc is LIBC Next **0.1.14** plus the pty, and exports 0.1.14's
+full ABI with the pty functions appended. bitwiseworks have since tagged 0.1.15, which uses the
+same two export ordinals (2034/2035) for different functions. **Don't install the preview
+on a 0.1.15 system, and don't let `yum update libc` replace it** (`exclude=libc*` in
+`yum.conf`), or `os2term.exe` will call the wrong function. A build on 0.1.15 will follow.
+
+## Building
+
+On OS/2, with gcc and wlink from the netlabs repository:
+
+1. Build LIBC Next with the pty series (the `pty-upstream` branch of the libc fork,
+   [TODO link]). The netlabs `libc` SRPM is the easiest route.
+2. Fetch libvterm 0.3.3 into `third_party/libvterm` and apply
+   `patches/libvterm-decset-47-altscreen.patch` (adds `DECSET 47`, the alternate screen
+   older xterm terminfo entries use).
+3. `LIBC_BT=<libc build tree>/src/emx sh build/build.sh` writes `out/os2term.exe`.
+
+`build/` also carries the scripts used for nano, readline and ncurses. `patches/` holds the
+readline and ncurses fixes, which are being offered to bitwiseworks separately. The ncurses
+patch goes to bitwiseworks/ncurses-os2. Rebuilding `tinfo6.dll` has to match the netlabs
+configure exactly, or its export ordinals shift (`build-ncurses-widec-match.sh`).
+
+`tests/` has off-screen pty tests. A pty echoes what you type, so getting text back proves
+nothing. Each test needs output only the far end could produce, such as arithmetic.
+
+## Licence
+
+[TODO — decision pending, see PUBLISH-CHECKLIST.md]. libvterm is MIT. The libc changes carry
+kLIBC's licence. GNU nano, readline and ncurses keep their own licences (GPLv3, GPLv3, MIT-X11).
+The nano binary is built from the unmodified GNU nano 9.2 release tarball with
+`build/build-nano.sh`.

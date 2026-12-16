@@ -1,0 +1,183 @@
+/* SPEC Tier-2 #8: Preferences notebook. Compiled + bound by wrc (Open Watcom
+ * resource compiler): `wrc -bt=os2 os2term.rc os2term_gcc.exe`. Self-contained --
+ * PM constants are #defined here with values grounded in /usr/include/os2emx.h
+ * (line cited) so wrc needs no <os2.h> include. IDs come from prefres.h. */
+#include "prefres.h"
+
+/* --- PM constants (os2emx.h) --------------------------------------------- */
+#define FCF_TITLEBAR      0x00000001L   /* :5926 */
+#define FCF_SYSMENU       0x00000002L   /* :5927 */
+#define FCF_DLGBORDER     0x00000100L   /* :5939 */
+#define WC_NOTEBOOK       0xffff0028    /* :4573 */
+#define WC_LISTBOX        0xffff0007    /* :4561 */
+#define WC_MLE            0xffff000a    /* :4564 */
+#define MLS_BORDER        0x0002        /* :8225 */
+#define MLS_VSCROLL       0x0004        /* :8226 */
+#define MLS_HSCROLL       0x0008        /* :8227 */
+#define WS_VISIBLE        0x80000000L   /* :4580 */
+#define WS_SYNCPAINT      0x02000000L   /* :4586 */
+#define FS_DLGBORDER      0x00000080L   /* :5981 -- ON by default */
+#define WS_GROUP          0x00010000L   /* :4590 */
+#define WS_TABSTOP        0x00020000L   /* :4591 */
+#define BKS_TABBEDDIALOG  0x0800        /* :10783 -- selects the NEW notebook */
+#define BKS_MAJORTABTOP   0x0040        /* :10764 */
+#define BKS_BACKPAGESTR   0x0004        /* :10759 -- the TOP-tab ordering default */
+#define ES_MARGIN         0x0008L       /* :6890 */
+#define DT_MNEMONIC       0x00002000    /* :4637 -- a static does NOT interpret '~'
+                                         * without this; buttons do it by default,
+                                         * which is why OK/Cancel underlined and the
+                                         * label next to them rendered a literal '~' */
+#define DID_OK            1             /* :6643 */
+#define DID_CANCEL        2             /* :6644 */
+
+DLGTEMPLATE IDD_PREFS LOADONCALL MOVEABLE DISCARDABLE
+BEGIN
+    /* 216 tall, not 200: a dialog unit is derived from the dialog's FONT, so
+     * moving to 9.WarpSans re-scaled every template coordinate and the page
+     * area came out shorter than the pages' own 150-unit layouts -- the top
+     * groupbox label was clipped. The notebook grew by the same amount rather
+     * than re-laying out all three pages against the new metric.
+     *
+     * SIZEBORDER, not DLGBORDER: the pages carry enough controls that a fixed
+     * dialog crowds them, and on a machine whose font metrics differ from the
+     * ones this template was laid out against there is no way to recover. The
+     * notebook and buttons are re-laid out on WM_SIZE. */
+    DIALOG "Preferences", IDD_PREFS, 40, 40, 250, 216, ,
+           FCF_TITLEBAR | FCF_SYSMENU | FCF_SIZEBORDER
+    PRESPARAMS PP_FONTNAMESIZE, "9.WarpSans"
+    BEGIN
+        /* BKS_TABBEDDIALOG selects the NEW (Warp 4) notebook; IBM: "Indicates a
+         * new notebook control is desired. (The default is an old notebook.)"
+         * [DOC-IBM pm5.txt "Summary of Notebook Styles for New Notebook"]. Without
+         * it this drew the Warp 3 control, whose major tabs are a fixed narrow
+         * width -- which is why the tab text set with BKM_SETTABTEXT showed as
+         * single letters. The new notebook sizes tabs to their text.
+         *
+         * BKS_BACKPAGESTR, not BKS_BACKPAGESBR: the same topic lists BR as the
+         * ordering default for MAJORTAB*BOTTOM* and TR for MAJORTAB*TOP*, and this
+         * notebook is TOP -- the two were mismatched.
+         *
+         * BKS_SQUARETABS dropped: it is in IBM's "Styles ignored by New Notebook"
+         * list, along with the bind, tab-shape and text-justification styles.
+         * BKS_POLYGONTABS must never be added here -- the same topic warns it
+         * overlaps BKS_BUTTONAREA and gives unexpected results with
+         * BKS_TABBEDDIALOG. */
+        CONTROL "", IDC_NOTEBOOK, 4, 24, 242, 188, WC_NOTEBOOK,
+                BKS_TABBEDDIALOG | BKS_MAJORTABTOP | BKS_BACKPAGESTR |
+                WS_VISIBLE | WS_GROUP | WS_TABSTOP
+        DEFPUSHBUTTON "~OK",     DID_OK,     134, 4, 52, 14
+        PUSHBUTTON    "~Cancel", DID_CANCEL, 192, 4, 52, 14
+    END
+END
+
+/* The three notebook pages use IBM's own page-dialog style word:
+ *     NOT FS_DLGBORDER | WS_VISIBLE | WS_SYNCPAINT
+ * taken from a shipped IBM notebook page template
+ * [SRC VisualAge C++ 3.08 iwftools.dlg:38, DLGTEMPLATE ID_SOMDLGPAGE2].
+ *
+ * FS_DLGBORDER (0x80) is ON unless a template turns it off, so a page dialog
+ * draws its own raised frame INSIDE the notebook -- which a stock WPS settings
+ * notebook does not have. Note this is the WINDOW STYLE field (the 7th), not
+ * the frame-control field (the 8th): setting the 8th to 0 changes nothing,
+ * measured. */
+DLGTEMPLATE IDD_PAGE_COLORS LOADONCALL MOVEABLE DISCARDABLE
+BEGIN
+    DIALOG "", IDD_PAGE_COLORS, 0, 0, 232, 150,
+           NOT FS_DLGBORDER | WS_VISIBLE | WS_SYNCPAINT
+    PRESPARAMS PP_FONTNAMESIZE, "9.WarpSans"
+    BEGIN
+        GROUPBOX      "Scheme", -1, 6, 118, 220, 28
+        AUTORADIOBUTTON "MS-~DOS", IDC_SCHEME_MSDOS, 12, 124, 60, 10, WS_GROUP | WS_TABSTOP
+        AUTORADIOBUTTON "~Tango",  IDC_SCHEME_TANGO, 84, 124, 60, 10
+        AUTORADIOBUTTON "~xterm",  IDC_SCHEME_XTERM, 156, 124, 60, 10
+
+        GROUPBOX      "Palette", -1, 6, 24, 220, 90
+        LTEXT         "Colour:", -1, 12, 100, 40, 8
+        CONTROL       "", IDC_COLORLIST, 12, 32, 96, 66, WC_LISTBOX,
+                      WS_VISIBLE | WS_TABSTOP | WS_GROUP
+        LTEXT         "R:", -1, 120, 92, 12, 8
+        ENTRYFIELD    "", IDC_RED,   134, 90, 30, 8, ES_MARGIN | WS_TABSTOP | WS_GROUP
+        LTEXT         "G:", -1, 120, 76, 12, 8
+        ENTRYFIELD    "", IDC_GREEN, 134, 74, 30, 8, ES_MARGIN | WS_TABSTOP
+        LTEXT         "B:", -1, 120, 60, 12, 8
+        ENTRYFIELD    "", IDC_BLUE,  134, 58, 30, 8, ES_MARGIN | WS_TABSTOP
+        PUSHBUTTON    "~Set", IDC_SETCOLOR, 174, 74, 44, 14
+
+        AUTOCHECKBOX  "~Bold as bright", IDC_BOLDBRIGHT, 12, 8, 120, 10, WS_TABSTOP | WS_GROUP
+    END
+END
+
+DLGTEMPLATE IDD_PAGE_BEHAVIOR LOADONCALL MOVEABLE DISCARDABLE
+BEGIN
+    DIALOG "", IDD_PAGE_BEHAVIOR, 0, 0, 232, 150,
+           NOT FS_DLGBORDER | WS_VISIBLE | WS_SYNCPAINT
+    PRESPARAMS PP_FONTNAMESIZE, "9.WarpSans"
+    BEGIN
+        AUTOCHECKBOX  "~Copy on select", IDC_COPYSEL, 12, 126, 140, 10, WS_GROUP | WS_TABSTOP
+        AUTOCHECKBOX  "Show ~menu bar",  IDC_MENUBAR, 12, 112, 140, 10
+        AUTOCHECKBOX  "~Audible bell",   IDC_BELL,    12,  98, 140, 10
+        LTEXT         "Scrollback lines (next launch):", -1, 12, 78, 150, 8
+        ENTRYFIELD    "", IDC_SCROLLBACK, 166, 76, 44, 8, ES_MARGIN | WS_TABSTOP | WS_GROUP
+        PUSHBUTTON    "~Font...", IDC_FONTBTN, 12, 52, 60, 14, WS_TABSTOP | WS_GROUP
+    END
+END
+
+DLGTEMPLATE IDD_PAGE_SHELL LOADONCALL MOVEABLE DISCARDABLE
+BEGIN
+    DIALOG "", IDD_PAGE_SHELL, 0, 0, 232, 150,
+           NOT FS_DLGBORDER | WS_VISIBLE | WS_SYNCPAINT
+    PRESPARAMS PP_FONTNAMESIZE, "9.WarpSans"
+    BEGIN
+        LTEXT      "User:", -1, 12, 132, 30, 8
+        LTEXT      "", IDC_SHUSER, 46, 132, 170, 8
+
+        LTEXT      "Shell in force:", -1, 12, 118, 60, 8
+        LTEXT      "", IDC_SHRESOLVED, 12, 108, 210, 8
+
+        GROUPBOX   "Override", -1, 6, 54, 220, 48
+        LTEXT      "~Shell:", -1, 12, 78, 30, 8, DT_MNEMONIC
+        ENTRYFIELD "", IDC_SHPATH, 46, 76, 130, 8, ES_MARGIN | WS_TABSTOP | WS_GROUP
+        PUSHBUTTON "Use ~bash", IDC_SHUSEBASH, 12, 58, 60, 14, WS_TABSTOP
+        LTEXT      "Blank = use $SHELL, then the passwd database.", -1, 80, 61, 142, 8
+
+        LTEXT      "", IDC_SHRCNOTE, 12, 38, 210, 8
+        PUSHBUTTON "Create startup file...", IDC_SHMKRC, 12, 16, 100, 14, WS_TABSTOP | WS_GROUP
+    END
+END
+
+/* Terminal > Set Title... -- one entry field, OK/Cancel. Sized to match the
+ * prefs dialog's button geometry so the two look like the same application. */
+DLGTEMPLATE IDD_SETTITLE LOADONCALL MOVEABLE DISCARDABLE
+BEGIN
+    DIALOG "Set Title", IDD_SETTITLE, 60, 60, 210, 54, ,
+           FCF_TITLEBAR | FCF_SYSMENU | FCF_DLGBORDER
+    PRESPARAMS PP_FONTNAMESIZE, "9.WarpSans"
+    BEGIN
+        LTEXT         "~Title:", -1, 6, 34, 30, 8, DT_MNEMONIC
+        ENTRYFIELD    "", IDC_TITLE, 38, 32, 164, 8, ES_MARGIN | WS_TABSTOP | WS_GROUP
+        DEFPUSHBUTTON "~OK",     DID_OK,     94, 6, 52, 14
+        PUSHBUTTON    "~Cancel", DID_CANCEL, 152, 6, 52, 14
+    END
+END
+
+/* Create ~/.bashrc (#85). The MLE is deliberately EDITABLE and pre-filled: the
+ * user approves (and may change) the exact bytes before they are written. The
+ * path is shown so there is no doubt what file is meant. */
+DLGTEMPLATE IDD_MKRC LOADONCALL MOVEABLE DISCARDABLE
+BEGIN
+    DIALOG "Create shell startup file", IDD_MKRC, 40, 30, 300, 190, ,
+           FCF_TITLEBAR | FCF_SYSMENU | FCF_DLGBORDER
+    PRESPARAMS PP_FONTNAMESIZE, "9.WarpSans"
+    BEGIN
+        LTEXT      "This file does not exist. It will be created as:", -1,
+                   8, 172, 284, 8
+        LTEXT      "", IDC_RCPATH, 8, 162, 284, 8
+        CONTROL    "", IDC_RCTEXT, 8, 36, 284, 122, WC_MLE,
+                   MLS_BORDER | MLS_VSCROLL | MLS_HSCROLL |
+                   WS_VISIBLE | WS_GROUP | WS_TABSTOP
+        AUTOCHECKBOX "Do not offer this again", IDC_RCNEVER, 8, 22, 160, 10,
+                   WS_TABSTOP
+        DEFPUSHBUTTON "~Create", DID_OK,     180, 6, 52, 14
+        PUSHBUTTON    "~Cancel", DID_CANCEL, 238, 6, 52, 14
+    END
+END

@@ -1,0 +1,95 @@
+From: pmterminal (OS/2 PM terminal + kLIBC pty project)
+Subject: ncurses (OS/2 kLIBC keyboard build): _nc_timed_wait never select()s the input fd
+
+THE BUG. In the OS/2 port lib_twait.c is built with USE_KLIBC_KBD (curses.priv.h,
+for __OS2__ && __KLIBC__). In that configuration the input fd is added to the
+fd_set only under #if !USE_KLIBC_KBD, so count stays 0 and the "select() fallback"
+inside the KbdPeek() polling loop is select(0, <empty set>, 10 ms) -- a plain
+sleep. Readiness is then judged ONLY by KbdPeek(), which reads the PHYSICAL
+keyboard queue. That is fine on a console and wrong on a pty, pipe or socket:
+KbdPeek fails with ERROR_KBD_DETACHED (464) or sees an empty queue, so after the
+ESC of an arrow key ncurses waits out the FULL ESCDELAY, returns bare 27, and the
+rest of the sequence arrives as separate keys. Measured: Up took 984 ms and
+yielded 27/79/65 instead of 259 (KEY_UP).
+
+THE FIX. Always put _ifd in the set (drop the !USE_KLIBC_KBD guard), and in the
+KbdPeek loop call select() for real: >0 means ready; <0 with errno != EINTR (kLIBC
+returns EINVAL for a console handle) drops the fd from saved_set, recomputes count
+from the mouse fd only, and keeps polling KbdPeek at 10 ms exactly as the stock
+code did. EINTR still breaks out as before. Measured after: Up -> 259 KEY_UP in
+0 ms; PgUp -> 339 KEY_PPAGE in 0-8 ms; a real console is unaffected.
+
+APPLY WITH -p1 from the root of the bitwiseworks tree (headers normalised
+2026-09-18; they previously named an absolute scratchpad path and needed -p2):
+
+    unzip ncurses-github-6.4-os2.zip
+    cd ncurses-os2-6.4-os2 && patch -p1 < ../ncurses-twait-select-pty.patch
+
+That reproduces the patched tree this directory used to carry (verified: the only
+file differing from the pristine zip is ncurses/tty/lib_twait.c, and applying this
+patch makes it byte-identical). lib_twait.c.instrumented.bak beside this file is
+the TWAIT_DBG-instrumented variant used to measure the bug; it is not part of the
+fix. Build: ../build-ncurses-widec-match.sh (match the stock configure, or the
+export table shifts and stock binaries hit SYS2070).
+
+--- a/ncurses/tty/lib_twait.c
++++ b/ncurses/tty/lib_twait.c
+@@ -351,12 +351,10 @@
+      */
+     FD_ZERO(&set);
+ 
+-#if !USE_KLIBC_KBD
+     if (mode & TW_INPUT) {
+ 	FD_SET(sp->_ifd, &set);
+ 	count = sp->_ifd + 1;
+     }
+-#endif
+     if ((mode & TW_MOUSE)
+ 	&& (fd = sp->_mouse_fd) >= 0) {
+ 	FD_SET(fd, &set);
+@@ -377,6 +375,20 @@
+ #endif
+ 
+ #if USE_KLIBC_KBD
++    /*
++     * kLIBC/OS/2: a console handle is not selectable (kLIBC select() fails
++     * with EINVAL for it), so keyboard readiness is polled with KbdPeek().
++     * But the input fd need not be the console: under a terminal emulator
++     * hosting us on a kLIBC pty (or a pipe/socket) the bytes are in the fd,
++     * KbdPeek() sees nothing (it fails with ERROR_KBD_DETACHED, or looks at
++     * an empty console queue) and only select() can tell.  Previously the fd
++     * was never put in the set, so select(0, ...) was a mere 10 ms sleep and
++     * every ESC sequence waited out the full ESCDELAY and fell apart.
++     *
++     * So poll both: KbdPeek() first, then select() on the fd.  If select()
++     * rejects the fd (a real console), drop it from the set and carry on
++     * polling KbdPeek() at 10 ms as before.
++     */
+     for (saved_set = set;; set = saved_set) {
+ 	if ((mode & TW_INPUT)
+ 	    && (sp->_extended_key
+@@ -391,8 +403,22 @@
+ 	tv.tv_sec = 0;
+ 	tv.tv_usec = (milliseconds == 0) ? 0 : (10 * 1000);
+ 
+-	if ((result = select(count, &set, NULL, NULL, &tv)) != 0)
+-	    break;
++	result = select(count, &set, NULL, NULL, &tv);
++	if (result > 0)
++	    break;		/* fd readable (pty/pipe/socket) */
++	if (result < 0) {
++	    if (errno == EINTR)
++		break;		/* as before: let the caller see it */
++	    /* not a selectable handle (console): KbdPeek() only from now on */
++	    FD_ZERO(&saved_set);
++	    count = 0;
++	    if ((mode & TW_MOUSE)
++		&& (fd = sp->_mouse_fd) >= 0) {
++		FD_SET(fd, &saved_set);
++		count = fd + 1;
++	    }
++	    result = 0;
++	}
+ 
+ 	/* Time out ? */
+ 	if (milliseconds >= 0 && _nc_gettime(&t0, FALSE) >= milliseconds) {

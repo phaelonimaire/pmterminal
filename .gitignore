@@ -1,0 +1,5 @@
+out/
+third_party/
+*.o
+*.exe
+*.a
