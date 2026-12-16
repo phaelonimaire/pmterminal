@@ -16,21 +16,33 @@ full-screen programs all work.
 - ncurses programs: GNU nano 9.2 was ported to test with (built in the binary zip).
   Arrow and navigation keys need the patched `tinfo6.dll` (see *Runtime*).
 - xterm-class terminal emulation through [libvterm](https://www.leonerd.org.uk/code/libvterm/)
-  (alt-screen, SGR colour, OSC titles, application cursor keys)
-- scrollback, mouse selection, PM clipboard copy/paste (multi-kilobyte pastes are not
-  truncated), UTF-8 end to end with a per-line CP850 fallback
+  (alt-screen, 16/256/truecolour, OSC titles, application cursor keys, mouse reporting)
+- resizing: the shell gets `SIGWINCH` and the new size
+- scrollback, mouse selection, PM clipboard copy/paste, UTF-8 end to end with a per-line
+  CP850 fallback
 - font zoom (Ctrl+plus/minus/0), colour schemes, a Preferences notebook, a choice of shell
 
 ## Known problems
 
-- **Full-screen VIO programs** (`tedit`, other OS/2-native text-mode programs) **do not
-  render**. An earlier experimental build hosted them through VIO interception. Bringing that
-  into this terminal is the main missing piece.
-- `ssh` run inside the terminal echoes the password as you type it. The pty honours `ECHO`,
-  so the cause is still being found.
-- When a program exits, the prompt sometimes doesn't come back until the next key.
-- The key typed straight after Ctrl+C can be lost. Ctrl+C is not echoed as `^C`.
-- Typing `exit` leaves the window open. File > New Window closes immediately.
+Measured on the release build (2026-12-16) unless marked otherwise.
+
+- **Full-screen VIO programs don't work.** `tedit` run inside the terminal crashes (`SYS1811`,
+  trap 0000). An earlier experimental build hosted VIO programs; bringing that in is the main
+  missing piece.
+- **Ctrl-D doesn't end input** (`cat > file` needs Ctrl-C). A libc pty defect.
+- **A very large paste into bash itself can lose or reorder lines** (1,500 lines did; 200 were
+  fine). The same paste into a program such as `cat` or nano arrives intact.
+- Ctrl-C at the prompt doesn't discard the line, and the next key is lost.
+- The mouse wheel recalls shell history instead of scrolling the window.
+- Minimizing the window shrinks the terminal to 6 columns and cuts the screen and scrollback to
+  that width.
+- nano's mouse mode (`nano -m`) ignores clicks, although the terminal sends them.
+- Underlined text doesn't show as underlined.
+- Typing `exit` leaves the window open.
+- `ssh` run inside the terminal echoes the password as you type it.
+- With `cmd.exe` as the shell, each command line appears twice.
+- When a PM program started from the shell exits, the prompt sometimes waits for a key (not
+  re-measured).
 - `posix_openpt()` is still a stub. Use `openpty()`.
 
 ## Runtime (what the binary zip installs, and why)
