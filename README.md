@@ -64,7 +64,7 @@ locked by then). The installer keeps the stock DLL as `libcn0.stock.dll`.
 **LIBC version:** the preview libc is LIBC Next **0.1.15** (bitwiseworks master `a505565`) plus
 the pty: every 0.1.14 and 0.1.15 export at its usual ordinal, with the pty functions appended at
 2036–2041. It can replace a 0.1.14 or 0.1.15 system libc; the installer refuses anything newer.
-Stop yum replacing it (`exclude=libc*` in `yum.conf`), or `os2term.exe` loses `openpty`.
+Stop yum replacing it (`exclude=libc` in the `[main]` section of `/@unixroot/etc/yum/yum.conf`), or `os2term.exe` loses `openpty`.
 
 ## Building
 
