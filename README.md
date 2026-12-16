@@ -49,11 +49,10 @@ unlock utility, because the DLL is in use, and then a reboot. Don't install it f
 `CONFIG.SYS` (the boot hangs at `PMSHELL.EXE`) or from `STARTUP.CMD` (the DLL is already
 locked by then). The installer keeps the stock DLL as `libcn0.stock.dll`.
 
-**LIBC version:** the preview libc is LIBC Next **0.1.14** plus the pty, and exports 0.1.14's
-full ABI with the pty functions appended. bitwiseworks have since tagged 0.1.15, which uses the
-same two export ordinals (2034/2035) for different functions. **Don't install the preview
-on a 0.1.15 system, and don't let `yum update libc` replace it** (`exclude=libc*` in
-`yum.conf`), or `os2term.exe` will call the wrong function. A build on 0.1.15 will follow.
+**LIBC version:** the preview libc is LIBC Next **0.1.15** (bitwiseworks master `a505565`) plus
+the pty: every 0.1.14 and 0.1.15 export at its usual ordinal, with the pty functions appended at
+2036–2041. It can replace a 0.1.14 or 0.1.15 system libc; the installer refuses anything newer.
+Stop yum replacing it (`exclude=libc*` in `yum.conf`), or `os2term.exe` loses `openpty`.
 
 ## Building
 
