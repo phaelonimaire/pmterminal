@@ -1,4 +1,10 @@
 #!/bin/sh
+# KNOWN ISSUE (2026-12-16 clean-clone build): the final link fails with
+#   emxomf: libgnu.a(...) is not an a.out file
+# because lib/libgnu.a holds OMF objects. Workaround used for the released nano.exe:
+# extract it (cd src/gl && ar x ../../lib/libgnu.a) and link the .o files directly,
+# with -lcx. Build deps on a fresh box: watcom-wlink-hll (wl.exe), ncurses-devel,
+# and libcx-devel pinned to the installed libcx version (the newest needs libc 0.1.15).
 # Build GNU nano 9.2 for OS/2 (kLIBC + ncursesw), for use as a real full-screen
 # app test of the M6 terminal. Runs on the VM. Builds on a LOCAL path (C:/build)
 # not the VBox share, so make's timestamp logic is reliable.
