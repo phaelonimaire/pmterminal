@@ -29,9 +29,6 @@ Measured on the release build (2026-12-16) unless marked otherwise.
 - **Full-screen VIO programs don't work.** `tedit` run inside the terminal crashes (`SYS1811`,
   trap 0000). An earlier experimental build hosted VIO programs; bringing that in is the main
   missing piece.
-- **Ctrl-D doesn't end input** (`cat > file` needs Ctrl-C). A libc pty defect.
-- **A very large paste into bash itself can lose or reorder lines** (1,500 lines did; 200 were
-  fine). The same paste into a program such as `cat` or nano arrives intact.
 - Ctrl-C at the prompt doesn't discard the line, and the next key is lost.
 - The mouse wheel recalls shell history instead of scrolling the window.
 - Minimizing the window shrinks the terminal to 6 columns and cuts the screen and scrollback to
