@@ -62,6 +62,8 @@ characters of burst input.
 | `fkpty` | does `forkpty()` give the child a terminal on 0/1/2, as its foreground group? | the child reports tty, leader and foreground, and prints `n*3+1` for a typed `n` |
 | `ptyleak` | are a pty's named objects gone after every close, and does `openpty()` survive a name still in use? | nothing left behind on three close paths; 4500 opens with one pty held all succeed |
 
+Run `lesstest` as `LT97_LF=1 ./lesstest.exe`: without it the test file has CRLF line ends and its
+`G` step meets the known `...skipping...` problem (see the top-level README, *Known problems*).
 `lesstest` needs a `less` built with `patches/less-pty-keys.patch`; stock `less` fails its
 Down step. `sshecho` needs OpenSSH installed and an ssh server to connect to.
 

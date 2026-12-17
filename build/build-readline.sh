@@ -4,6 +4,10 @@
 # NOTE: OS/2 has no /bin/sh, so CONFIG_SHELL/SHELL must point at sh.exe or
 # configure dies running support/config.sub.
 set -e
+# The readline-os2 tag has no generated configure script: run `autoconf` in SRC
+# first (the netlabs spec runs `autoreconf -fvi`; with autoconf 2.71 its autoheader
+# step stops on missing templates, after configure is written, and the tree's own
+# config.h.in is the one to use).
 SRC=${SRC:?set SRC to the bitwiseworks readline-os2 8.0 source with patches/readline-os2-pty-input.patch applied}
 BLD=${BLD:-C:/var/tmp/rlbuild}
 SH=/@unixroot/usr/bin/sh.exe

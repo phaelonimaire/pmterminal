@@ -33,7 +33,7 @@ Without `--keep-cr` the patches to the CRLF files fail to apply.
 
 Build the release flavour as described in LIBC Next's own documentation (for a netlabs
 RPM build, rebuild the `libc` source RPM with the patches added). Existing ordinals do
-not change; six exports are added at the end of `libc.def`, so every existing program
+not change; seven exports (2036-2042) are added at the end of `libc.def`, so every existing program
 keeps working.
 
 The patched `libcn0.dll` has to **be** the system LIBC: do not load it beside the stock
