@@ -5,8 +5,10 @@
  * IBM (Control Program Guide): when a process ends owning a mutex, waiting
  * and later requests get ERROR_SEM_OWNER_DIED; measured (know fact #152),
  * such a request does not take ownership and every later one returns at
- * once, so the old mutex excludes nothing. An open of such a mutex also
- * returns ERROR_SEM_OWNER_DIED, but the handle is opened.
+ * once, so the old mutex excludes nothing. IBM also documents that an open
+ * of such a mutex returns ERROR_SEM_OWNER_DIED with the handle opened
+ * (cp3.txt:3781); on the kernel these tests ran on, the open returned 0 (the
+ * setup lines print it) and only the request returned ERROR_SEM_OWNER_DIED.
  *
  * Case 1 (the process that recovers first):
  *  1. child A opens the pty's mutex by name, takes it, and exits owning it;
@@ -28,8 +30,9 @@
  * lock, dup() of the slave, open() of the slave by name and fork() must
  * each succeed (one fresh pty per operation), and a write through the new
  * fd (the forked child's, for fork) must reach the slave.
- * Before: each failed (the open of the owner-died mutex was taken as an
- * error; a fork failed in its FORK_CHILD callback).
+ * Before: all three passed too: on this kernel the open of the owner-died
+ * mutex returned 0, so the old DLL's "only 0 is success" check never saw
+ * ERROR_SEM_OWNER_DIED. The case guards the documented 105 return.
  *
  * Case c (two threads on one fd): two threads of the parent are blocked
  * writing to the master when the owner dies. Afterwards generation 2 must
@@ -44,8 +47,12 @@
  * fd stays on generation 0); the parent recovers to .m1; child C then dies
  * owning .m1. The parent creates and holds .m2; D's write must wait for it
  * and complete once it is released; the slave reads "AD".
- * Before: D's open of .m1 returned ERROR_SEM_OWNER_DIED, the move failed
- * and D wrote with no lock.
+ * Before: also passed, because the open of .m1 returned 0. D's path was: its
+ * request on .m returned ERROR_SEM_OWNER_DIED; it moved to .m1 (the open
+ * returned 0, so the dead .m1 was installed), the request on .m1 returned
+ * ERROR_SEM_OWNER_DIED, and it moved again to .m2, where it waited. On a
+ * kernel whose open returns ERROR_SEM_OWNER_DIED, the old DLL stopped at
+ * .m1 and wrote with no lock.
  *
  * Children are killed and reaped on every exit path; every wait is bounded.
  */
@@ -278,7 +285,7 @@ static int case_window(int op)
     if (op != 2 && fd >= 0) close(fd);
     close(m); close(s);
     printf("  case b %s: %s\n", ops[op], ok && okData ? "PASS"
-           : !ok ? "FAIL (the open of the owner-died mutex was taken as an error)"
+           : !ok ? "FAIL (the operation failed after the owner died)"
            : "FAIL (data lost)");
     return ok && okData;
 }
