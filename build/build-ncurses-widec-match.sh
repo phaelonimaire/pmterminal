@@ -4,9 +4,14 @@
 # --without-progs, which dropped the 31 tic functions (_nc_capcmp, _nc_parse_entry,
 # ...) from tinfo6 -> shifted ordinals -> stock binaries (infocmp) hit SYS2070
 # (bad ordinal). This drops --without-progs and adds the two --with flags the
-# spec passes. Builds into C:/build/ncurses/widec6b. (tracker #1)
+# spec passes.
+#
+#   SRC=<ncurses-os2 6.4 tree with patches/ncurses-os2-lib_twait-select-pty.patch
+#        applied, on a local disk>  sh build/build-ncurses-widec-match.sh
+#
+# Builds into $SRC/widec6b.
 set -x
-SRC=C:/build/ncurses
+SRC=${SRC:?set SRC to the patched ncurses-os2 6.4 source tree}
 WORK=$SRC/widec6b
 grep -c "KbdPeek() only from now on" $SRC/ncurses/tty/lib_twait.c || { echo "source not patched"; exit 1; }
 
@@ -16,12 +21,12 @@ export EMXOMFLD_TYPE=WLINK EMXOMFLD_LINKER=wl.exe
 export CC=gcc CXX=g++ CXXCPP="g++ -E" CXXLIBS="-lstdc++"
 export GREP=grep AR_OPTS="cru"
 export LDFLAGS="-Zbin-files -Zhigh-mem -Zomf -Zargs-wild -Zargs-resp"
-# NO -lcx (2026-09-19). The netlabs spec passes it, but under -Zomf the linker
+# NO -lcx. The netlabs spec passes it, but under -Zomf the linker
 # resolves -lcx to cx_s.a, which libcx-devel does NOT ship -- it provides
 # libcx.a/libcx0.a only. With it, configure dies at the first link with the
 # uninformative "C compiler cannot create executables" (rc=77), and the real
-# error is only visible in widec6b/config.log. rlsrc/build-readline.sh hit the
-# same trap and documents the same conclusion. If a later ncurses genuinely
+# error is only visible in widec6b/config.log. build-readline.sh hits the
+# same trap. If a later ncurses genuinely
 # needs a libcx API this will surface as an unresolved symbol at link time --
 # which is a legible failure, unlike the one above.
 export LIBS=""

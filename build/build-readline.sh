@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the patched OS/2 readline 8.0 (fixes the dropped-character bug in
-# rl_getc/waiting_char). Builds on C: (not the N: share) for speed.
+# rl_getc/waiting_char). Builds in a local work directory (BLD) for speed.
 # NOTE: OS/2 has no /bin/sh, so CONFIG_SHELL/SHELL must point at sh.exe or
 # configure dies running support/config.sub.
 set -e

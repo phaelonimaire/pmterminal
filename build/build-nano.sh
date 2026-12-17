@@ -1,24 +1,25 @@
 #!/bin/sh
-# KNOWN ISSUE (2026-12-16 clean-clone build): the final link fails with
-#   emxomf: libgnu.a(...) is not an a.out file
-# because lib/libgnu.a holds OMF objects. Workaround used for the released nano.exe:
-# extract it (cd src/gl && ar x ../../lib/libgnu.a) and link the .o files directly,
-# with -lcx. Build deps on a fresh box: watcom-wlink-hll (wl.exe), ncurses-devel,
-# and libcx-devel pinned to the installed libcx version (the newest needs libc 0.1.15).
-# Build GNU nano 9.2 for OS/2 (kLIBC + ncursesw), for use as a real full-screen
-# app test of the M6 terminal. Runs on the VM. Builds on a LOCAL path (C:/build)
-# not the VBox share, so make's timestamp logic is reliable.
+# Build GNU nano 9.2 for OS/2 (kLIBC + ncursesw), as shipped with pmterminal.
+#
+#   SRC=<unpacked nano-9.2 source>  [BLD=<local work dir>]  sh build/build-nano.sh
+#
+# Build deps: gcc, watcom-wlink-hll, ncurses-devel, and libcx-devel matching the
+# installed libcx. Builds in a local work directory (not a network or VirtualBox
+# share), so make's timestamp logic is reliable.
+#
+# Linked as a.out, not -Zomf: gnulib's lib/libgnu.a cannot be fed to the OMF
+# linker ("is not an a.out file"). The ncurses import libraries link either way.
 set -x
 SRC=${SRC:?set SRC to the unpacked GNU nano 9.2 source}
-WORK=C:/build/nano-9.2
+BLD=${BLD:-C:/var/tmp/nanobuild}
 
 # fresh local copy
-rm -rf C:/build/nano-9.2
-mkdir -p C:/build
-cp -r "$SRC" C:/build/ || exit 1
-cd "$WORK" || exit 1
+rm -rf "$BLD"
+mkdir -p "$BLD"
+cp -r "$SRC"/. "$BLD"/ || exit 1
+cd "$BLD" || exit 1
 
-# The OS/2 autoconf trio (recipes/rebuild-a-netlabs-package.md section 3). Keep the
+# The OS/2 autoconf settings. Keep the
 # ambient ';'-separated, drive-lettered PATH (so the kLIBC shell finds its tools)
 # and instead tell autoconf about the platform:
 #  - PATH_SEPARATOR=';'      autoconf's ':'-split would shred "C:/usr/bin;..." ;
@@ -34,12 +35,11 @@ export ac_executable_extensions='.exe'
 export CONFIG_SHELL=/usr/bin/sh.exe
 export SHELL=/usr/bin/sh.exe
 
-# OS/2 gcc/OMF toolchain (same as build-gcc.sh) + wlink
-export EMXOMFLD_TYPE=WLINK EMXOMFLD_LINKER=wl.exe
+# a.out build (see the top of this file): no -Zomf, no EMXOMFLD_TYPE
 export CC=gcc
-export CFLAGS="-O2 -Zomf"
+export CFLAGS="-O2"
 export CPPFLAGS="-I/@unixroot/usr/include"
-export LDFLAGS="-Zomf -Zhigh-mem -Zargs-wild -Zargs-resp -lcx"
+export LDFLAGS="-Zhigh-mem -Zargs-wild -Zargs-resp -lcx"
 # pre-set so PKG_CHECK_MODULES([NCURSESW]) skips pkg-config and uses these
 export NCURSESW_CFLAGS="-I/@unixroot/usr/include"
 export NCURSESW_LIBS="/@unixroot/usr/lib/ncursesw_dll.a /@unixroot/usr/lib/tinfo_dll.a"
@@ -64,6 +64,7 @@ touch config.h 2>/dev/null
 find . -name 'stamp-h*' -exec touch {} + 2>/dev/null
 
 echo "===== MAKE ====="
-make SHELL=/usr/bin/sh.exe > make.log 2>&1
+# lib and src only: the top level would build the docs, which needs makeinfo.
+{ make -C lib SHELL=/usr/bin/sh.exe && make -C src SHELL=/usr/bin/sh.exe; } > make.log 2>&1
 echo "make rc=$? (tail:)"; tail -40 make.log
 ls -la src/nano.exe 2>/dev/null || ls -la src/nano 2>/dev/null
