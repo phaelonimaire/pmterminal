@@ -31,7 +31,7 @@
 /* ---------------------------------------------------------------- frames -- */
 #pragma pack(2)
 typedef struct {                  /* the VIO router's frame (measured)          */
-    USHORT es_reg, ds_reg;        /* pushed by vhroute.asm                      */
+    USHORT es_reg, ds_reg;        /* pushed by vhentry.asm                      */
     ULONG  ret_router;            /* far return into the router                 */
     USHORT caller_ds, near_addr, index;
     ULONG  caller_ret;            /* far return into the application            */
