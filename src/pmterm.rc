@@ -1,5 +1,5 @@
-/* SPEC Tier-2 #8: Preferences notebook. Compiled + bound by wrc (Open Watcom
- * resource compiler): `wrc -bt=os2 os2term.rc os2term_gcc.exe`. Self-contained --
+/* Preferences notebook. Compiled + bound by wrc (Open Watcom
+ * resource compiler): `wrc -bt=os2 pmterm.rc pmterm_gcc.exe`. Self-contained --
  * PM constants are #defined here with values grounded in /usr/include/os2emx.h
  * (line cited) so wrc needs no <os2.h> include. IDs come from prefres.h. */
 #include "prefres.h"
@@ -160,7 +160,7 @@ BEGIN
     END
 END
 
-/* Create ~/.bashrc (#85). The MLE is deliberately EDITABLE and pre-filled: the
+/* Create ~/.bashrc. The MLE is deliberately EDITABLE and pre-filled: the
  * user approves (and may change) the exact bytes before they are written. The
  * path is shown so there is no doubt what file is meant. */
 DLGTEMPLATE IDD_MKRC LOADONCALL MOVEABLE DISCARDABLE

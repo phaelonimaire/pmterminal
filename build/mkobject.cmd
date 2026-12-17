@@ -1,6 +1,6 @@
 /* Put a "pmterminal" object on the desktop, so testing is a double-click.
  * Run once, from an OS/2 command prompt:  mkobject.cmd
- * PROGTYPE=PM matters -- os2term is a Presentation Manager program, and a
+ * PROGTYPE=PM matters -- pmterm is a Presentation Manager program, and a
  * VIO/WINDOWABLEVIO object would start it in the wrong session type.
  * Re-running is safe: SysCreateObject with "U" UPDATES the existing object
  * rather than making a second one. */

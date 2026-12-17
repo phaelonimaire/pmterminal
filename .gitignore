@@ -3,3 +3,5 @@ third_party/
 *.o
 *.exe
 *.a
+*.obj
+*.dll

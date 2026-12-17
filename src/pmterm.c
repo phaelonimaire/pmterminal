@@ -1,12 +1,10 @@
 /*
- * os2term.c -- M6 PM terminal.
+ * pmterm.c -- pmterminal, a Presentation Manager terminal.
  *
  * VT bytes -> libvterm (xterm-class VT state machine) -> our glyph+RGB CELL
- * model -> GPI paint. libvterm replaced libtmt (2026-08-13): libtmt had no
- * alt-screen and no OSC, so vim/less/mc corrupted the screen and window titles
- * were impossible. libvterm gives alt-screen, OSC (title), full SGR, and
- * app-cursor-mode-aware key encoding -- most SPEC Tier-1 items land on a callback
- * instead of hand-rolled parser work. libvterm is MIT-licensed (safe to link).
+ * model -> GPI paint. libvterm (MIT licence) supplies the alternate screen, OSC
+ * window titles, full SGR and application-cursor-aware key encoding, so most
+ * terminal features land on a callback instead of hand-rolled parser work.
  *
  * ARCHITECTURE (TermSession / TermView split)
  * -------------------------------------------
@@ -18,10 +16,10 @@
  *     Displays exactly ONE session at a time (`cur`); a background session keeps
  *     parsing into its own cells but does not paint.
  *
- * For v1 there is one session and one view (1:1). The `sessions[]`/`sel` list and
- * view_select() are the seams tabs will use.
+ * There is one session per view; the `sessions[]`/`sel` list is where tabs
+ * would attach.
  *
- * SCROLLBACK (SPEC Tier-1 #1, 2026-09-05): each session owns a ring of lines that
+ * SCROLLBACK: each session owns a ring of lines that
  * libvterm pushed off the top of the PRIMARY screen (sb_pushline), stored as CELLs.
  * `sb_view` says how far back the view is scrolled (0 = live). The view draws the
  * top `sb_view` rows from the ring and the rest from the live screen, hides the
@@ -31,50 +29,58 @@
  * scrolls (libvterm only pushes primary-buffer rows, and the chords pass through
  * to the application there). sb_popline hands lines back when the window grows.
  *
- * Build: build-gcc.sh (gcc -Zomf, links libvterm/libvterm.a).
+ * Build: gcc -Zomf against the pty-enabled LIBC Next, linking libvterm.a; the
+ * resources are bound with wrc or rc.
  */
 #define INCL_WIN
-#define INCL_WINCLIPBOARD        /* WinOpenClipbrd/WinSetClipbrdData (SPEC #2)   */
-#define INCL_WINMENUS            /* MM_INSERTITEM/WinCheckMenuItem (SPEC #4 menu)*/
-#define INCL_WINSTDFONT          /* WinFontDlg / FONTDLG (SPEC #3 font dialog)   */
-#define INCL_WINSTDBOOK          /* WC_NOTEBOOK / BKM_* (SPEC #8 prefs notebook) */
-#define INCL_WINDIALOGS          /* WinLoadDlg/WinProcessDlg/WinDismissDlg (#8)  */
-#define INCL_WINENTRYFIELDS      /* EM_* entry fields (prefs) (#8)               */
-#define INCL_WINLISTBOXES        /* LM_* colour listbox (#8)                     */
-#define INCL_WINBUTTONS          /* BM_* radio/check buttons (#8)                */
+#define INCL_WINCLIPBOARD        /* WinOpenClipbrd/WinSetClipbrdData   */
+#define INCL_WINMENUS            /* MM_INSERTITEM/WinCheckMenuItem*/
+#define INCL_WINSTDFONT          /* WinFontDlg / FONTDLG   */
+#define INCL_WINSTDBOOK          /* WC_NOTEBOOK / BKM_* */
+#define INCL_WINDIALOGS          /* WinLoadDlg/WinProcessDlg/WinDismissDlg  */
+#define INCL_WINENTRYFIELDS      /* EM_* entry fields (prefs)               */
+#define INCL_WINLISTBOXES        /* LM_* colour listbox                     */
+#define INCL_WINBUTTONS          /* BM_* radio/check buttons                */
 #define INCL_WINSHELLDATA        /* Prf* (persist scheme/font settings)          */
 #define INCL_GPI
 #define INCL_GPIBITMAPS          /* GpiCreateBitmap, GpiBitBlt, back-buffer     */
 #define INCL_DEV                 /* DevOpenDC (memory device context)           */
 #define INCL_DOSPROCESS          /* DosWaitThread, TID (reader-thread join)     */
 #define INCL_DOSMEMMGR           /* DosAllocSharedMem (giveable clipboard text) */
-#define INCL_DOSSESMGR           /* DosStartSession/STARTDATA (VIO backend, 5.1)*/
-#define INCL_DOSERRORS           /* NO_ERROR and the ERROR_* the VIO backend tests */
+#define INCL_DOSSESMGR           /* DosStartSession/STARTDATA (VIO host)     */
+#define INCL_DOSERRORS           /* NO_ERROR and the ERROR_* the VIO host tests */
+#define INCL_DOSSEMAPHORES       /* VIO host contract mutex                */
+#define INCL_DOSMODULEMGR        /* DosLoadModule/DosQueryProcAddr: AMouse; DosQueryModuleName */
 #include <os2.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>          /* read/write/close/dup/dup2              */
 #include <fcntl.h>           /* FD_CLOEXEC                             */
-#include <errno.h>           /* EINTR/EAGAIN in the reader (tracker #35) */
+#include <errno.h>           /* EINTR/EAGAIN in the reader */
 #include <termios.h>         /* struct winsize                         */
 #include <sys/ioctl.h>       /* ioctl, TIOCSWINSZ                      */
 #include <sys/select.h>      /* select, fd_set (bounded reader)        */
 #include <sys/time.h>        /* struct timeval                         */
 #include <signal.h>          /* kill, SIGWINCH                         */
+#include <sys/wait.h>        /* waitpid: the shell exiting closes the window */
 #include <process.h>         /* _beginthread, spawnl                   */
 #include <pty.h>             /* openpty (LIBC Next)                    */
 #include <pwd.h>             /* getpwnam -- the user's login shell      */
 #include "vterm.h"
-#include "prefres.h"          /* prefs-notebook resource IDs (SPEC #8)  */
-#include "cp850.h"            /* VIO cell bytes <-> Unicode (#50)       */
+#include "prefres.h"          /* prefs-notebook resource IDs  */
+#include "cp850.h"            /* CP850 bytes <-> Unicode            */
 
 
 /* Reader thread -> window: a chunk of pty output ready to parse. mp1 = a malloc'd
  * RDR_CHUNK (window frees it) carrying the owning session; mp2 = length. */
 #define WM_APP_DATA  (WM_USER + 1)
+/* Reader thread -> window: the session's shell has exited and its last output
+ * has been posted (WM_APP_DATA is ordered before this). mp1 = the session. */
+#define WM_APP_CHILDEXIT (WM_USER + 4)
+#define INI_APP "pmterminal"     /* OS2.INI application name for all settings */
 
-/* Drains queued master-side output when the pty was full (#34). Runs only while
+/* Drains queued master-side output when the pty was full. Runs only while
  * something is actually queued -- started when a write cannot complete, stopped
  * as soon as the queue empties, so an idle terminal keeps no timer. */
 /* Posted to fit the frame to the grid once the first WM_SIZE has finished.
@@ -98,22 +104,21 @@
 #define CELLW   9
 #define CELLH   16
 #define MAX_TABS 16              /* sessions a single view can host (tab seam)   */
-#define SB_LINES 1000            /* scrollback lines per session (SPEC #1 default; */
-                                 /* configurable when the prefs dialog lands)      */
+#define SB_LINES 1000            /* default scrollback lines per session (the     */
+                                 /* Preferences dialog can change it)              */
 #define IDM_SCHEME_BASE 0x9100   /* menu ids: +i for colour scheme i               */
 #define IDM_BOLD_BRIGHT 0x9200   /* the "Bold as bright" toggle item               */
 #define IDM_MENUBAR     0x9300   /* "Menu bar" show/hide toggle (in the system menu)*/
 #define IDM_TERMINAL    0x9301   /* the action-bar "Terminal" top-level item        */
 #define IDM_FONT        0x9302   /* the "Font..." item (opens WinFontDlg)           */
 #define IDM_FONT_DEFAULT 0x9303  /* "Default font" -- restore the 9x16 DOS cell     */
-#define IDM_COPYSEL     0x9304   /* "Copy on select" toggle (SPEC #14)              */
-#define IDM_FIND        0x9305   /* "Find..." -- scrollback search (SPEC #13)       */
-#define IDM_NEWWIN      0x9306   /* "New window" -- spawn another instance (SPEC #12)*/
-#define IDM_PREFS       0x9307   /* "Preferences..." -- the settings notebook (#8)  */
-/* Menu structure follows xfce4-terminal's, which is what SPEC.md measures against:
- * File / Edit / View / Terminal / Help. Ids 0x9310+ are the commands that menu
- * shape asks for and this terminal did not have. Tabs (and therefore xfce's File
- * tab items and its whole Tabs menu) wait on SPEC Tier-3 #15. */
+#define IDM_COPYSEL     0x9304   /* "Copy on select" toggle              */
+#define IDM_FIND        0x9305   /* "Find..." -- scrollback search       */
+#define IDM_NEWWIN      0x9306   /* "New window" -- spawn another instance*/
+#define IDM_PREFS       0x9307   /* "Preferences..." -- the settings notebook  */
+/* Menu structure follows xfce4-terminal's: File / Edit / View / Terminal / Help.
+ * Ids 0x9310+ are the commands that menu shape asks for. There are no tabs yet,
+ * so xfce's tab items and its Tabs menu are absent. */
 #define IDM_FILE        0x9310   /* top-level: File                                 */
 #define IDM_EDIT        0x9311   /* top-level: Edit                                 */
 #define IDM_VIEW        0x9312   /* top-level: View                                 */
@@ -136,7 +141,7 @@
 #define IDM_ENC_CP850   0x9323   /*   ... > OS/2 CP850                               */
 #define IDM_MKRC        0x9324   /* Terminal > Create ~/.bashrc...                   */
 
-/* How to read the bytes a program sends (#59).
+/* How to read the bytes a program sends.
  *
  * ENC_AUTO is the default, and it exists because a single bash session mixes both
  * kinds: bash and ported Unix software send UTF-8, while ping/ifconfig/CMD.EXE and
@@ -152,19 +157,19 @@
 
 /* GPI code page 1208 is UTF-8: a logical font created with it takes UTF-8 bytes
  * straight from GpiCharStringAt. Whether a given font really honours it is
- * measured, never assumed -- see font_draws_utf8(). (#59) */
+ * measured, never assumed -- see font_draws_utf8(). */
 #define PMT_CP_UTF8  1208
 
 /* One rendered cell. fg/bg each carry EITHER a palette index (0..255) OR a
  * 24-bit RGB literal, self-describing via the COL_* macros -- so 16-colour cells
  * still recolour on a scheme switch while 256/truecolour cells hold absolute RGB
- * (SPEC Tier-2 #10). */
+ *. */
 /* `ch` is a UNICODE CODEPOINT, not a drawable byte. The model stays encoding-
  * independent and the VIEW decides how to render it (glyph_bytes), so the same
  * cell can go to a UTF-8 font, a CP850 font or the clipboard without any of them
  * having to agree. Widening this from UCHAR was free: the struct already carried
  * UCHAR pad[3], so sizeof(CELL) is still 12 and the scrollback ring costs the
- * same. (#59) */
+ * same. */
 typedef struct { LONG fg, bg; uint32_t ch; } CELL;
 
 /* Forward decls: session and view reference each other. */
@@ -179,12 +184,16 @@ struct _TermSession {
     int  ready;                      /* 1 once libvterm is set up                 */
     int  master, slave;              /* pty ends: front-end holds master; shell the slave */
     int  child_pid;                  /* the shell on the slave (hard-killed on close) */
+    int  child_gone;                 /* reader reaped the shell              */
+    ULONG vio_sid;                   /* the VIO host session (0 = none)       */
+    volatile USHORT *vio_blk;        /* host contract block: rows, cols, raw  */
+    HMTX  vio_mtx;                   /* guards vio_blk[2]                     */
     TID  reader_tid;                 /* reader thread id (-1 = none)              */
     volatile int stopping;           /* set before teardown: reader must not post after */
     int  rows, cols;
     int  curr, curc, cur_vis;
     int  altscreen;                  /* in alt-screen (scrollback excluded later) */
-    int  mouse_mode;                 /* VTERM_PROP_MOUSE_* the app enabled (0=none) SPEC #11 */
+    int  mouse_mode;                 /* VTERM_PROP_MOUSE_* the app enabled (0=none) */
     int  dirty;                      /* screen changed since last paint (batch flag) */
     char title[128];                 /* OSC 0/2 title, accumulated across fragments */
     int  tlen;
@@ -199,7 +208,7 @@ struct _TermSession {
     int   sb_count;                  /* lines held, <= sb_cap                       */
     int   sb_head;                   /* ring index of the OLDEST line               */
     int   sb_view;                   /* view offset: 0 = live, N = N lines back     */
-    /* Input encoding (#59). libvterm always runs in UTF-8 mode, so anything the
+    /* Input encoding. libvterm always runs in UTF-8 mode, so anything the
      * program sends that is NOT UTF-8 is converted here, at the door. enc_pend
      * holds the bytes of a UTF-8 sequence split across two read() chunks -- a
      * sequence does not respect chunk boundaries, and deciding validity needs all
@@ -207,7 +216,7 @@ struct _TermSession {
     int   enc_mode;                  /* ENC_AUTO / ENC_UTF8 / ENC_CP850             */
     UCHAR enc_pend[4];
     int   enc_npend;
-    /* Output queued for the pty master (#34). The master is O_NONBLOCK, so a
+    /* Output queued for the pty master. The master is O_NONBLOCK, so a
      * write from the PM thread never sleeps; whatever the pty will not take now
      * waits here and is drained on a timer. EVERYTHING bound for the master goes
      * through this queue, in order -- see session_write(). */
@@ -230,21 +239,21 @@ struct _TermView {
     HPS     hpsMem;
     HBITMAP hbm;
     LONG    bmcx, bmcy;              /* current back-buffer pel dimensions        */
-    TermSession *sessions[MAX_TABS]; /* hosted sessions (tab seam; v1 uses [0])   */
+    TermSession *sessions[MAX_TABS]; /* hosted sessions (one today: [0])        */
     int          nsess;
     int          sel;               /* index of the frontmost session            */
     TermSession *cur;               /* == sessions[sel], the one that paints      */
-    /* Selection & clipboard (SPEC Tier-1 #2). Coordinates are DISPLAY-grid cells
+    /* Selection & clipboard. Coordinates are DISPLAY-grid cells
      * (row 0 = top visible row, col 0 = left), the same space view_render draws
      * and session_display_row reads, so a selection covers scrollback and live
      * rows uniformly. It is cleared when the grid's meaning changes (scroll, new
-     * output), since anchoring to recycled scrollback lines is a Tier-2 refinement. */
+     * output); anchoring to recycled scrollback lines is not attempted. */
     int sel_on;                     /* a selection exists (highlight + copy)      */
     int sel_drag;                   /* left button down, tracking a drag          */
-    int mouse_app_drag;             /* left button down, reporting to the app (#11)*/
+    int mouse_app_drag;             /* left button down, reporting to the app*/
     int sel_ar, sel_ac;             /* anchor cell (drag start)                   */
     int sel_cr, sel_cc;             /* current end cell                           */
-    /* Colour scheme (SPEC Tier-1 #4). `palette` = the active 16 RGBs (installed
+    /* Colour scheme. `palette` = the active 16 RGBs (installed
      * as the GPI logical colour table); `scheme` indexes schemes[]; bold_bright
      * toggles the bold-as-bright brightening. Per-view so tabs/windows can differ. */
     LONG palette[16];
@@ -254,22 +263,23 @@ struct _TermView {
     HWND  menubar;                  /* the action-bar menu (FID_MENU), toggleable    */
     HWND  menu_file, menu_edit, menu_view, menu_help;  /* the other four pull-downs  */
     HWND  settings_menu;            /* the "Terminal" pull-down (scheme/bold items)  */
-    HWND  menu_enc;                 /* Terminal > Character Encoding sub-menu (#59)  */
+    HWND  menu_enc;                 /* Terminal > Character Encoding sub-menu  */
     int   fitted;                   /* the frame has been fitted to the grid once    */
     int   enc_default;              /* ENC_* a NEW session starts in; persisted      */
     HWND  sysmenu_drop;             /* system-menu drop-down (holds the "Menu bar" toggle) */
     int   menubar_visible;
-    int   copy_on_sel;              /* SPEC #14: auto-copy the selection on button-up */
-    int   bell_on;                  /* SPEC #8: audible bell enabled (default 1)     */
-    int   scheme_custom;            /* SPEC #8: palette edited -> persist RGBs, not a name */
-    int   sb_lines;                 /* SPEC #8: scrollback ring size (read at create) */
-    /* Scrollback search (SPEC #13). A match reuses the selection highlight. */
+    int   copy_on_sel;              /* auto-copy the selection on button-up */
+    int   wheel_keys;               /* same-tick Up/Down pair = a wheel notch */
+    int   bell_on;                  /* audible bell enabled (default 1)     */
+    int   scheme_custom;            /* palette edited -> persist RGBs, not a name */
+    int   sb_lines;                 /* scrollback ring size (read at create) */
+    /* Scrollback search. A match reuses the selection highlight. */
     int   find_active;             /* search bar shown; keys drive it, not bash    */
     char  find_term[128];
     int   find_len;
     int   find_have;               /* a match is currently located/highlighted     */
     int   find_lastL, find_lastC;  /* last match: absolute line + column (F3 cont.) */
-    /* Font (SPEC Tier-1 #3). `font_fa`/`font_pts` are the logical-font request; the
+    /* Font. `font_fa`/`font_pts` are the logical-font request; the
      * cell size is DERIVED from the realised font's metrics (cellw/cellh/cbaseline),
      * except the default which forces a 9x16 box (font_box{cx,cy} > 0). Per-view. */
     FATTRS font_fa;                 /* logical-font request, PINNED to a physical    */
@@ -282,7 +292,7 @@ struct _TermView {
     int    font_boxcx, font_boxcy;  /* forced char box (0 = derive cell from metrics)*/
     int    font_utf8;               /* the realised font ACCEPTED code page 1208 --  */
                                     /* measured by drawing, not by a return code;    */
-                                    /* see font_draws_utf8(). 0 -> CP850 fold. (#59) */
+                                    /* see font_draws_utf8(). 0 -> CP850 fold. */
     int    cellw, cellh, cbaseline; /* cell pels + baseline descender                */
     LONG   dev_fontresx, dev_fontresy; /* SCREEN device font resolution (pels/inch),   */
                                        /* from DevQueryCaps -- the pt->pel factor for  */
@@ -304,7 +314,7 @@ typedef struct { TermSession *s; int n; } RDR_CHUNK;   /* n data bytes follow th
 #define COL_IDX(c)    ((int)((ULONG)(c) & 0xFFUL))
 #define COL_RGBVAL(c) ((LONG)((ULONG)(c) & 0xFFFFFFUL))
 
-/* Built-in 16-colour schemes (SPEC Tier-1 #4). Index N is ANSI colour N, so a
+/* Built-in 16-colour schemes. Index N is ANSI colour N, so a
  * scheme is just the 16 RGBs the GPI logical colour table maps our attr nibble
  * through -- switching one repaints without touching the cell model. The DEFAULT
  * is the MS-DOS / VGA text palette (what an OS/2 user expects); Tango (xfce4-
@@ -362,7 +372,7 @@ static LONG col_resolve(const LONG *pal, LONG c)
 
 /* Map a libvterm cell colour to a CELL colour: an index stays an index (0..255,
  * so it tracks the scheme / uses the xterm-256 ramp), truecolour stays absolute
- * RGB (SPEC #10). Defaults -> scheme fg 7 / bg 0. Bold brightens a dim INDEXED
+ * RGB. Defaults -> scheme fg 7 / bg 0. Bold brightens a dim INDEXED
  * foreground only (a truecolour fg is left exactly as the app sent it). */
 static LONG vt_cell_color(const VTermScreen *scr, VTermColor col,
                           int is_fg, int bold, int bold_bright)
@@ -402,8 +412,7 @@ static void view_set_bold_bright(TermView *v, int on);
  * (box drawing, shades, blocks, common TUI glyphs) to the equivalent OS/2
  * codepage-850/437 byte, so full-screen apps (ncurses box(), mc, dialog) draw
  * real lines instead of '?'. Returns 0 when there is no single-byte equivalent.
- * (Exact UTF-8 rendering is deferred with the FreeType plan; this covers the
- * glyphs TUIs actually use in codepage mode.) */
+ * Used only for a font that cannot draw UTF-8 (see font_draws_utf8()). */
 static UCHAR unicode_to_cp850(uint32_t ch)
 {
     switch (ch) {
@@ -484,11 +493,11 @@ static void cell_from_vt(const TermSession *s, const VTermScreenCell *vc, CELL *
     LONG fg = vt_cell_color(s->vts, vc->fg, 1, vc->attrs.bold, bb);
     LONG bg = vt_cell_color(s->vts, vc->bg, 0, 0, bb);
     if (vc->attrs.reverse) { LONG t = fg; fg = bg; bg = t; }
-    /* Keep the codepoint. This used to fold to a CP850 byte here, which threw away
-     * everything CP850 has no byte for BEFORE the view ever saw it -- and made
-     * cell_to_vt() push that byte back into libvterm as if it were a codepoint
-     * when the window grew and scrollback was popped. Folding now happens at draw
-     * time, and only for a font that cannot take UTF-8. (#59) */
+    /* Keep the codepoint. Folding to a CP850 byte here would throw away
+     * everything CP850 has no byte for before the view ever saw it, and
+     * cell_to_vt() would push that byte back into libvterm as if it were a
+     * codepoint when scrollback is popped. Folding happens at draw time, and
+     * only for a font that cannot take UTF-8. */
     out->ch = ch ? ch : ' ';
     out->fg = fg; out->bg = bg;
 }
@@ -596,7 +605,7 @@ static void session_flush_paint(TermSession *s)
     }
 }
 
-/* ---- input encoding: program bytes -> UTF-8 for libvterm (#59) -------------- */
+/* ---- input encoding: program bytes -> UTF-8 for libvterm -------------- */
 
 /* Append one codepoint's UTF-8. Nothing here exceeds the BMP: CP850 does not
  * reach it and a pass-through sequence is copied verbatim, not re-encoded. */
@@ -611,9 +620,7 @@ static void enc_put_ucs(char *buf, int *n, unsigned long uc)
 }
 
 /* One CP850 byte as UTF-8. cp850_to_ucs covers 0x80..0xFF; below that CP850 and
- * ASCII agree. This is the conversion that was written for #50, applied to the
- * VIO backend only, and so never reached the pty -- which is where the OS/2 tools
- * that emit CP850 actually run. */
+ * ASCII agree. OS/2's own command-line tools emit CP850 on the pty. */
 static void enc_put_cp850(char *buf, int *n, UCHAR b)
 {
     enc_put_ucs(buf, n, b < 0x80 ? (unsigned long)b
@@ -721,8 +728,8 @@ static void session_ingest_line(TermSession *s, const char *bytes, int n)
  * direction (keystrokes -> the pty master) is session_feed(); do not confuse them,
  * they take the same arguments and writing one into the other's call site sends
  * the program's own output back to it. This is the ONLY way program bytes may
- * enter libvterm: it runs in UTF-8 mode, so handing it CP850 directly reproduces
- * the exact corruption #59 is about.
+ * enter libvterm: it runs in UTF-8 mode, so CP850 handed to it directly turns
+ * every accented letter and box-drawing character into garbage.
  *
  * The encoding verdict is reached per LINE rather than per read(). A read can
  * span two programs' output -- a UTF-8 prompt and then a CP850 tool -- and one
@@ -769,7 +776,7 @@ static int scr_movecursor(VTermPos pos, VTermPos oldpos, int visible, void *user
 
 static int scr_bell(void *user)
 {
-    /* Rate-limit (SPEC Tier-1 #6). A program can emit bells in a tight loop --
+    /* Rate-limit. A program can emit bells in a tight loop --
      * e.g. a mis-ported full-screen app spinning on a broken input path -- and an
      * unthrottled WinAlarm then pegs the desktop hard enough to hang the box
      * (observed with the OS/2 `less` port). Ring at most ~4x/sec. */
@@ -777,7 +784,7 @@ static int scr_bell(void *user)
     static ULONG last = 0;
     ULONG now;
     HAB  hab = (s && s->view) ? WinQueryAnchorBlock(s->view->hwnd) : NULLHANDLE;
-    if (s && s->view && !s->view->bell_on) return 1;   /* SPEC #8: audible bell off */
+    if (s && s->view && !s->view->bell_on) return 1;   /* audible bell off */
     now = WinGetCurrentTime(hab);
     if (now - last >= 250) { WinAlarm(HWND_DESKTOP, WA_NOTE); last = now; }
     return 1;
@@ -795,10 +802,10 @@ static int scr_settermprop(VTermProp prop, VTermValue *val, void *user)
         s->altscreen = val->boolean;
         s->dirty = 1;
         break;
-    case VTERM_PROP_MOUSE:                /* app enabled/disabled mouse tracking (SPEC #11) */
+    case VTERM_PROP_MOUSE:                /* app enabled/disabled mouse tracking */
         s->mouse_mode = val->number;      /* VTERM_PROP_MOUSE_NONE/CLICK/DRAG/MOVE */
         break;
-    case VTERM_PROP_TITLE: {              /* OSC 0/2 -> title bar (SPEC #5) */
+    case VTERM_PROP_TITLE: {              /* OSC 0/2 -> title bar */
         VTermStringFragment f = val->string;
         if (f.initial) s->tlen = 0;
         if (f.len && s->tlen + (int)f.len < (int)sizeof s->title - 1) {
@@ -843,7 +850,7 @@ static int scr_sb_pushline(int cols, const VTermScreenCell *cells, void *user)
     line = &s->sb[slot * MAXCOLS];
     for (i = 0; i < cols; i++) cell_from_vt(s, &cells[i], &line[i]);
     s->sb_len[slot] = cols;
-    s->sb_view = 0;                            /* new output snaps to the bottom (SPEC #1) */
+    s->sb_view = 0;                            /* new output snaps to the bottom */
     if (s->view) s->view->sel_on = 0;          /* content scrolled -> drop the selection   */
     s->dirty = 1;                              /* range changed -> repaint + re-mirror bar */
     return 1;
@@ -889,31 +896,34 @@ static const VTermScreenCallbacks screen_cbs = {
     NULL,              /* sb_pushline4 */
 };
 
-/* ---- output to the pty master (#34) ----------------------------------------
+/* ---- output to the pty master ----------------------------------------
  * A write to the master can come up short, and OUR pty says so explicitly:
- * ptyWrite returns a short count or -EAGAIN once the ring is full (F-14 bounds
- * the master side to PTY_WR_MASTER_SLICES even in BLOCKING mode), and -EIO when
- * the far end is gone. Both call sites below used to discard the result, so the
- * tail of a paste, or of any input typed while a full-screen app was flooding
- * output, was dropped with nothing reported. A truncated command line can still
+ * ptyWrite returns a short count or -EAGAIN once the ring is full (the master
+ * side is bounded even in BLOCKING mode), and -EIO when the far end is gone.
+ * Ignoring the result would silently drop the tail of a paste, or of input typed
+ * while a full-screen app floods output. A truncated command line can still
  * be a valid command, which is what makes the silence dangerous.
  *
  * Everything bound for the master is queued and drained in order. Appending
  * first, always, is not laziness: writing new bytes while older ones are still
  * queued would REORDER the input stream. */
 
-/* Did the queue actually get used? A paste that succeeds proves delivery but not
- * that the ring ever filled, and a fix for short writes that never sees one has
- * not been tested. M6_WRLOG=1 records every short write, EAGAIN and queue
- * high-water mark so a run can be checked instead of assumed. */
-static void wrlog(const char *what, int a, int b)
+/* Diagnostics. PMTERM_DEBUG=reader,font (any combination) appends traces of
+ * the pty reader thread and of font selection to pmterminal-debug.log in the
+ * directory named by TMP (or the current directory). A PM program has no
+ * console, so a file is the only place these can go. */
+static int dbg_on(const char *cat)
 {
-    static int on = -1;
-    FILE *f;
-    if (on < 0) on = getenv("M6_WRLOG") ? 1 : 0;
-    if (!on) return;
-    f = fopen("C:/wrlog.txt", "a");
-    if (f) { fprintf(f, "%-8s %d %d\n", what, a, b); fclose(f); }
+    const char *e = getenv("PMTERM_DEBUG");
+    return e && strstr(e, cat) != NULL;
+}
+static FILE *dbg_open(void)
+{
+    char path[CCHMAXPATH];
+    const char *t = getenv("TMP");
+    snprintf(path, sizeof path, "%s%spmterminal-debug.log",
+             t ? t : "", t && *t && t[strlen(t)-1] != '\\' && t[strlen(t)-1] != '/' ? "/" : "");
+    return fopen(path, "a");
 }
 
 /* Push as much of the queue as the pty will take right now. Never blocks - the
@@ -924,14 +934,12 @@ static void session_write_drain(TermSession *s)
     while (s->wr_len > 0) {
         int w = write(s->master, s->wr_buf, s->wr_len);
         if (w > 0) {
-            if (w < s->wr_len) wrlog("short", w, s->wr_len);
             s->wr_len -= w;
             if (s->wr_len) memmove(s->wr_buf, s->wr_buf + w, (size_t)s->wr_len);
             continue;                              /* progress: keep going */
         }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            wrlog("eagain", s->wr_len, 0);
             return;                                /* the timer will retry */
         }
         if (w == 0) return;                        /* no progress, no error: later */
@@ -991,10 +999,8 @@ static void session_write(TermSession *s, const char *bytes, int n)
     }
     memcpy(s->wr_buf + s->wr_len, bytes, (size_t)n);
     s->wr_len += n;
-    wrlog("queue", n, s->wr_len);
 
     session_write_drain(s);
-    if (s->wr_len > 0) wrlog("left", s->wr_len, 0);
 
     if (s->view && s->view->hwnd) {
         if (s->wr_len > 0) WinStartTimer(WinQueryAnchorBlock(s->view->hwnd),
@@ -1010,28 +1016,21 @@ static void session_write(TermSession *s, const char *bytes, int n)
 static void out_cb(const char *bytes, size_t len, void *user)
 {
     TermSession *s = (TermSession *)user;
-#ifdef OUTDBG
-    {   FILE *f = fopen("C:/out.log", "a");
-        if (f) { size_t i; fprintf(f, "out len=%d:", (int)len);
-                 for (i = 0; i < len; i++) fprintf(f, " %02x", (unsigned char)bytes[i]);
-                 fprintf(f, "\n"); fclose(f); } }
-#endif
     if (s && len) session_write(s, bytes, (int)len);
 }
 
-/* The starting content for a created ~/.bashrc (#85). Deliberately tiny: whatever
+/* The starting content for a created ~/.bashrc. Deliberately tiny: whatever
  * ships here we own the bugs in, and the user can edit it in the dialog before a
  * byte is written.
  *
  * THE \[ \] WRAPPING IS LOAD-BEARING. Everything non-printing in PS1 must sit
  * inside \[ ... \] or readline counts those bytes as screen columns, mis-measures
- * the prompt width, and redraws the line wrongly -- which is the exact shape of
- * the "prompt prints what was typed" symptom still open on #69. A prompt we ship
- * must not create that.
+ * the prompt width, and redraws the line wrongly. A prompt we ship must not do
+ * that.
  *
  * The \e]0;...\a segment is an OSC 0 title sequence, which this terminal already
- * honours (SPEC Tier-1 #5), so this one line also gives the shell-set window
- * title asked for in #80 without any terminal code. */
+ * honours, so this one line also sets the window title to the current
+ * directory without any terminal code. */
 static const char BASHRC_TEMPLATE[] =
     "# created by pmterminal -- edit freely, it will not be rewritten\r\n"
     "[ -z \"$PS1\" ] && return          # not interactive: do nothing\r\n"
@@ -1102,14 +1101,14 @@ static void view_offer_bashrc(TermView *v)
         }
     }
     if (WinQueryButtonCheckstate(dlg, IDC_RCNEVER))
-        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term",
+        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP,
                               (PSZ)"NoBashrcOffer", (PSZ)"1");
     WinDestroyWindow(dlg);
 }
 
 /* Say what the environment is MISSING -- and only when something is. Silence when
  * everything is present: an advisory printed on every launch is the banner that
- * was just removed (#73) wearing a more helpful hat.
+ * was just removed wearing a more helpful hat.
  *
  * This only REPORTS. It does not write anything, anywhere. Creating the files it
  * names is a separate, consented step with the content shown first -- because
@@ -1178,7 +1177,7 @@ static void session_env_advice(TermSession *s)
 }
 
 /* Which shell should this terminal run? xterm's order, with OS/2's own traps
- * guarded (maintainer's idea, 2026-09-26).
+ * guarded.
  *
  *   1. $SHELL            -- what the session already decided.
  *   2. getpwnam($USER)   -- the login shell from the passwd database.
@@ -1210,7 +1209,7 @@ static const char *shell_for_session(char *buf, size_t cb)
          * this application, which outranks both the inherited environment and a
          * passwd entry they may not control. Blank means "decide for me". */
         static char pref[CCHMAXPATH];
-        PrfQueryProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Shell",
+        PrfQueryProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Shell",
                               (PSZ)"", pref, sizeof pref);
         cand[0] = pref[0] ? pref : getenv("SHELL");
     }
@@ -1239,8 +1238,25 @@ static const char *shell_for_session(char *buf, size_t cb)
     return buf;
 }
 
+/* "-i" (force interactive) is a Unix-shell flag. CMD.EXE and 4OS2 do not
+ * know it: `cmd.exe -i` prints "SYS1034: The system cannot find the command
+ * processor in the path specified." before its first prompt. They are
+ * interactive on a pty without it. */
+static int shell_wants_dash_i(const char *path)
+{
+    const char *b = path, *p;
+    char low[16];
+    int i;
+    for (p = path; *p; p++) if (*p == '/' || *p == '\\') b = p + 1;
+    for (i = 0; b[i] && i < (int)sizeof low - 1; i++)
+        low[i] = (char)((b[i] >= 'A' && b[i] <= 'Z') ? b[i] + 32 : b[i]);
+    low[i] = 0;
+    return strcmp(low, "cmd.exe") && strcmp(low, "cmd") &&
+           strcmp(low, "4os2.exe") && strcmp(low, "4os2");
+}
+
 /* Keystrokes -> the backend (pty master). No-op if the shell never started.
- * Typing while scrolled back snaps the view to the live screen first (SPEC #1). */
+ * Typing while scrolled back snaps the view to the live screen first. */
 static void session_feed(TermSession *s, const char *bytes, int n)
 {
     if (!s) return;
@@ -1263,21 +1279,18 @@ static void session_vt_key(TermSession *s, VTermKey key, VTermModifier mod)
  * BOUNDED reader: select() with a short timeout, re-checking `stopping` each
  * pass, instead of a bare blocking read(). This is what makes the shutdown
  * handshake robust: session_close() sets `stopping` and joins us (DosWaitThread)
- * -- we exit on the FLAG ALONE, because a force-killed child (C:/hardkill.exe,
- * ring 0) never runs the pty close path, so the master may never see EOF (see
- * STATUS.md F-9). Worst case we exit one 200 ms slice after `stopping` is set. */
-/* Reader-side trace (M6_RDRLOG=1). A PM process has no console, so this goes to
- * a file. It exists because the conhost provably wrote 333 bytes into the pty
- * slave while this window rendered nothing, and from outside the process there
- * is no way to tell whether the master saw them, whether the post reached the
- * window, or whether libvterm swallowed them. */
+ * -- we exit on the FLAG ALONE, because a force-killed child never runs the
+ * pty close path, so the master may never see EOF. Worst case we exit one
+ * 200 ms slice after `stopping` is set. */
+/* PMTERM_DEBUG=reader: what the reader thread saw from the master -- the one
+ * place that tells "nothing arrived" apart from "arrived but not drawn". */
 static void rdrlog(const char *what, int a, int b)
 {
     static int on = -1;
     FILE *f;
-    if (on < 0) on = getenv("M6_RDRLOG") ? 1 : 0;
+    if (on < 0) on = dbg_on("reader");
     if (!on) return;
-    f = fopen("C:\\OS2TERM.LOG", "a");
+    f = dbg_open();
     if (!f) return;
     fprintf(f, "reader: %s a=%d b=%d errno=%d\n", what, a, b, errno);
     fclose(f);
@@ -1287,7 +1300,7 @@ static void session_reader(void *arg)
 {
     TermSession *s = (TermSession *)arg;
     unsigned char buf[8192];        /* large reads -> fewer chunks/messages/paints */
-    int n;
+    int n, exited = 0;
     rdrlog("started, master fd", s->master, 0);
     for (;;) {
         fd_set rf;
@@ -1297,19 +1310,43 @@ static void session_reader(void *arg)
         FD_ZERO(&rf); FD_SET(s->master, &rf);
         tv.tv_sec = 0; tv.tv_usec = 200000;      /* 200 ms poll slice */
         r = select(s->master + 1, &rf, NULL, NULL, &tv);
-        /* An INTERRUPTED syscall is not a dead session (tracker #35). This used
-         * to `break` on any r < 0, which ends the reader FOREVER and leaves a
-         * window that renders its startup banner and then nothing -- exactly how
-         * the VIO backend looked on 2026-09-19 while the conhost was provably
-         * writing 333 bytes into the pty. EINTR happens on this box: DosWaitChild
-         * in the conhost returns ERROR_INTERRUPT on its first call, every run. */
+        /* An INTERRUPTED syscall is not a dead session. Breaking on any r < 0
+         * would end the reader for good and leave a window that shows its
+         * startup banner and then nothing, and EINTR has been seen here in
+         * practice. */
         if (r < 0) { rdrlog("select<0", r, errno); if (errno == EINTR) continue; break; }
-        if (r == 0) continue;                    /* timeout: re-check stopping */
+        if (r == 0) {                            /* timeout: re-check stopping */
+            /* The window closes when the SHELL exits, as xterm does on
+             * SIGCHLD -- not on master EOF, which a background job still holding
+             * the slave can postpone indefinitely. Reaped only on an idle slice, so everything
+             * the shell wrote before exiting has already been read and posted;
+             * one more idle slice after the reap catches a last trickle. */
+            if (s->child_gone) { exited = 1; break; }
+            /* With the VIO host in between, the shell is ptyhost's child,
+             * and ptyhost is a SESSION child of ours -- not a kLIBC child, so
+             * waitpid() cannot see it. ptyhost records the shell's exit (or
+             * its own failure) in the host block instead. */
+            if (s->vio_blk && s->vio_blk[4] >= 2) {
+                rdrlog("viohost: ptyhost state (shell exited / failed)", s->vio_blk[4], 0);
+                s->child_pid = 0;                /* gone: never hard-kill a reused pid */
+                s->child_gone = 1;
+                continue;                        /* one more slice for a last trickle */
+            }
+            if (s->child_pid > 0 && !s->vio_blk) {
+                int st;
+                if (waitpid(s->child_pid, &st, WNOHANG) == s->child_pid) {
+                    rdrlog("shell exited, status", st, 0);
+                    s->child_pid = 0;            /* reaped: never hard-kill the pid */
+                    s->child_gone = 1;
+                }
+            }
+            continue;
+        }
         if (!FD_ISSET(s->master, &rf)) continue;
         n = read(s->master, buf, sizeof buf);
         rdrlog("read", n, (int)errno);
         if (n < 0) { if (errno == EINTR || errno == EAGAIN) continue; break; }
-        if (n == 0) break;                       /* real EOF: the slave is gone */
+        if (n == 0) { exited = 1; break; }       /* real EOF: the slave is gone */
         if (s->stopping) break;                  /* don't post into a dying window */
         {
             RDR_CHUNK *ch = (RDR_CHUNK *)malloc(sizeof(RDR_CHUNK) + n);
@@ -1317,8 +1354,7 @@ static void session_reader(void *arg)
             ch->s = s; ch->n = n;
             memcpy(ch + 1, buf, n);
             /* The window frees the chunk when it processes the message, so a
-             * post that FAILS (queue full, window gone) leaks it -- the other
-             * half of tracker #35. */
+             * post that FAILS (queue full, window gone) must free it here. */
             if (!WinPostMsg(s->view->hwnd, WM_APP_DATA, MPFROMP(ch), MPFROMLONG((LONG)n))) {
                 rdrlog("WinPostMsg FAILED", n, 0);
                 free(ch);
@@ -1326,6 +1362,8 @@ static void session_reader(void *arg)
         }
     }
     rdrlog("EXITED (stopping=%d)", s->stopping, 0);
+    if (exited && !s->stopping)
+        WinPostMsg(s->view->hwnd, WM_APP_CHILDEXIT, MPFROMP(s), 0);
 }
 
 /* Tell the shell the grid changed: resize libvterm, re-snapshot cells, then push
@@ -1342,6 +1380,9 @@ static void session_resize(TermSession *s, int rows, int cols)
         memset(&ws, 0, sizeof ws);
         ws.ws_col = (unsigned short)cols; ws.ws_row = (unsigned short)rows;
         ioctl(s->master, TIOCSWINSZ, &ws);
+        /* a VIO program latches its geometry when it starts; this only
+         * reaches the NEXT one (resize of a running VIO app is out of scope). */
+        if (s->vio_blk) { s->vio_blk[0] = (USHORT)rows; s->vio_blk[1] = (USHORT)cols; }
         if (s->child_pid > 0) kill(s->child_pid, SIGWINCH);
     }
 }
@@ -1360,9 +1401,9 @@ static TermSession *session_create(TermView *view, int rows, int cols)
     s->stopping = 0;
     s->rows = rows; s->cols = cols;
     s->cur_vis = 1;
-    s->enc_mode = view ? view->enc_default : ENC_AUTO;   /* #59 */
+    s->enc_mode = view ? view->enc_default : ENC_AUTO;
 
-    s->sb_cap = (view && view->sb_lines > 0) ? view->sb_lines : SB_LINES;  /* SPEC #8 */
+    s->sb_cap = (view && view->sb_lines > 0) ? view->sb_lines : SB_LINES;
     s->sb     = (CELL *)malloc((size_t)s->sb_cap * MAXCOLS * sizeof(CELL));
     s->sb_len = (int *)malloc((size_t)s->sb_cap * sizeof(int));
     if (!s->sb || !s->sb_len) {        /* degrade honestly: no ring, terminal still works */
@@ -1373,11 +1414,11 @@ static TermSession *session_create(TermView *view, int rows, int cols)
     s->vt = vterm_new(rows, cols);
     if (!s->vt) { free(s->sb); free(s->sb_len); free(s); return NULL; }  /* don't leak the ring */
     /* libvterm runs in UTF-8 mode ALWAYS, and anything that is not UTF-8 is
-     * converted at the door instead (session_ingest). The 8-bit mode it used to run
-     * in is not a neutral pass-through: encoding.c:166 does
+     * converted at the door instead (session_ingest). libvterm's 8-bit mode is
+     * not a neutral pass-through: its encoding.c does
      * `is_gr = bytes[*pos] & 0x80; c = bytes[*pos] ^ is_gr`, i.e. it STRIPS the
-     * high bit off every byte >= 0x80, which is why a CP850 0xCD box rule arrived
-     * as 0x4D 'M'. (#59) */
+     * high bit off every byte >= 0x80 (a CP850 0xCD box rule would arrive as
+     * 0x4D 'M'). */
     vterm_set_utf8(s->vt, 1);
     s->vts = vterm_obtain_screen(s->vt);
     vterm_screen_enable_altscreen(s->vts, 1);            /* vim/less/mc */
@@ -1389,10 +1430,181 @@ static TermSession *session_create(TermView *view, int rows, int cols)
     return s;
 }
 
-/* Open a pty, start the reader thread, and spawn stock bash on the slave
- * (Backend A). Returns 1 on success. The patched libcn0 IS the system libc
- * (C:/newlibc + reboot) -- NEVER side-load a second libcn0 via
- * LIBPATHSTRICT+BEGINLIBPATH; that breaks kLIBC fork() (STATUS.md 2026-08-10). */
+/* Full-screen VIO programs, on the same path as everything else.
+ *
+ * A VIO program (tedit, ...) paints with Vio* calls and reads keys with
+ * KbdCharIn; it writes no byte stream, so a pty alone shows nothing. The shell
+ * therefore runs inside an invisible full-screen session whose program,
+ * ptyhost.exe, registers vhsub.dll as that session's VIO and KBD subsystem,
+ * attaches to OUR pty by name and runs the shell on it. Every VIO call any
+ * program of that session makes is then answered by vhsub, which turns screen
+ * writes into ANSI on the program's own stdout -- the pty -- and serves
+ * KbdCharIn from its stdin. So VIO output reaches libvterm by the same path as
+ * every other byte, and the terminal never learns which kind of program is
+ * running.
+ *
+ * The block \SHAREMEM\PMTVIO\<id> is the contract with vhsub: [0] rows,
+ * [1] cols (written here, at start and on resize), [2] the count of processes
+ * that want raw keys (ptyhost reacts to it), [3] set by ptyhost once it holds
+ * the slave.
+ *
+ * Returns 1 if the host session started. 0 means: no VIO support for this tab,
+ * fall back to spawning the shell directly (ptyhost.exe missing, PMTERM_VIOHOST=0,
+ * or DosStartSession refused -- e.g. 418 when we were not started from the WPS). */
+/* Say, in the terminal itself, why full-screen VIO programs will not display in
+ * this window. Never silent: the shell still runs, but a user who
+ * then starts tedit deserves to know why nothing appears. */
+static void vio_notice(TermSession *s, const char *why, long rc)
+{
+    char m[256];
+    int n = snprintf(m, sizeof m,
+        "\x1b[33mpmterminal: full-screen VIO programs will not display in this "
+        "window: %s", why);
+    if (rc >= 0 && n < (int)sizeof m) n += snprintf(m + n, sizeof m - n, " (rc %ld)", rc);
+    if (n < (int)sizeof m) n += snprintf(m + n, sizeof m - n, ".\x1b[0m\r\n");
+    if (n > (int)sizeof m - 1) n = sizeof m - 1;
+    vterm_input_write(s->vt, m, n);
+    vterm_screen_flush_damage(s->vts);
+    rdrlog(why, (int)rc, 0);
+}
+
+/* Keep the host session out of the Window List (Ctrl+Esc). It is started
+ * INVISIBLE, yet the Window List still shows it, and selecting it
+ * switches the display to a blank full-screen session. SWCNTRL.uchVisibility
+ * SWL_INVISIBLE / fbJump SWL_NOTJUMPABLE (pmshl.h:338-344; IBM pm4 "SWCNTRL
+ * Field - uchVisibility": "Invisible in startup list") on the entry whose
+ * idProcess is ptyhost. The entry is found through WinQuerySwitchList rather
+ * than WinQuerySwitchHandle(NULLHANDLE, pid), which on a miss returns the
+ * entry of "the most proximal ancestor process" (pm2 "WinQuerySwitchHandle -
+ * Remarks") -- that would be OUR window's entry. Returns 1 if hidden. */
+static int vio_hide_switch_entry(TermSession *s, PID pid)
+{
+    static SWBLOCK *swb;
+    const ULONG cap = 256;
+    HAB hab = (s->view && s->view->hwnd) ? WinQueryAnchorBlock(s->view->hwnd)
+                                         : WinQueryAnchorBlock(HWND_DESKTOP);
+    ULONG n, i;
+    if (!swb) swb = (SWBLOCK *)malloc(sizeof(SWBLOCK) + cap * sizeof(SWENTRY));
+    if (!swb) return 0;
+    n = WinQuerySwitchList(hab, swb, sizeof(SWBLOCK) + cap * sizeof(SWENTRY));
+    if (n > swb->cswentry) n = swb->cswentry;
+    for (i = 0; i < n; i++) {
+        SWENTRY *e = &swb->aswentry[i];
+        if (e->swctl.idProcess != pid) continue;
+        e->swctl.uchVisibility = SWL_INVISIBLE;
+        e->swctl.fbJump        = SWL_NOTJUMPABLE;
+        return WinChangeSwitchEntry(e->hswitch, &e->swctl) == 0;
+    }
+    return 0;
+}
+
+static int session_start_viohost(TermSession *s, const char *ptyname, const char *shell)
+{
+    static int seq;
+    static char envb[32768];
+    extern char **environ;
+    char exe[CCHMAXPATH], id[32], nm[96], inputs[CCHMAXPATH * 2];
+    PPIB ppib; PTIB ptib;
+    PVOID pv = NULL;
+    STARTDATA sd;
+    ULONG sid = 0;
+    PID pid = 0;
+    APIRET rc;
+    char *p, **e;
+    int k = 0;
+
+    if (getenv("PMTERM_VIOHOST") && !strcmp(getenv("PMTERM_VIOHOST"), "0")) return 0;  /* opted out */
+    DosGetInfoBlocks(&ptib, &ppib);
+    if (DosQueryModuleName(ppib->pib_hmte, sizeof exe, exe)) return 0;
+    p = strrchr(exe, '\\');
+    if (!p) return 0;
+    strcpy(p + 1, "ptyhost.exe");
+    if (access(exe, 0) != 0) {
+        vio_notice(s, "ptyhost.exe is not installed next to pmterm.exe", -1);
+        return 0;
+    }
+
+    snprintf(id, sizeof id, "%d_%d", getpid(), ++seq);
+    snprintf(nm, sizeof nm, "\\SHAREMEM\\PMTVIO\\%s", id);
+    rc = DosAllocSharedMem(&pv, (PSZ)nm, 4096, PAG_COMMIT | PAG_READ | PAG_WRITE);
+    if (rc) { vio_notice(s, "could not create the host block", (long)rc); return 0; }
+    s->vio_blk = (volatile USHORT *)pv;
+    memset(pv, 0, 64);                       /* layout: the top of vhost/ptyhost.c */
+    s->vio_blk[0] = (USHORT)s->rows; s->vio_blk[1] = (USHORT)s->cols;
+    snprintf(nm, sizeof nm, "\\SEM32\\PMTVIO\\%s", id);
+    if (DosCreateMutexSem((PSZ)nm, &s->vio_mtx, 0, FALSE)) s->vio_mtx = 0;
+
+    /* The session gets OUR environment (TERM already set) plus its id. */
+    for (e = environ; *e && k < (int)sizeof envb - 512; e++)
+        if (strncmp(*e, "PMTVIO_ID=", 10)) { strcpy(envb + k, *e); k += strlen(*e) + 1; }
+    k += sprintf(envb + k, "PMTVIO_ID=%s", id) + 1;
+    envb[k] = 0;
+
+    snprintf(inputs, sizeof inputs, "%s %s%s", ptyname, shell,
+             shell_wants_dash_i(shell) ? " -i" : "");
+    memset(&sd, 0, sizeof sd);
+    sd.Length      = sizeof sd;
+    sd.Related     = SSF_RELATED_CHILD;     /* so DosStopSession can end it */
+    sd.FgBg        = SSF_FGBG_BACK;
+    sd.TraceOpt    = SSF_TRACEOPT_NONE;
+    sd.PgmTitle    = (PSZ)"pmterminal VIO host";
+    sd.PgmName     = (PSZ)exe;
+    sd.PgmInputs   = (PSZ)inputs;
+    sd.Environment = (PBYTE)envb;
+    sd.InheritOpt  = SSF_INHERTOPT_PARENT;
+    sd.SessionType = SSF_TYPE_FULLSCREEN;   /* VioRegister is accepted only there */
+    sd.PgmControl  = SSF_CONTROL_INVISIBLE; /* measured: renders + takes input */
+    rc = DosStartSession(&sd, &sid, &pid);
+    if (rc && rc != ERROR_SMG_START_IN_BACKGROUND) {
+        DosFreeMem(pv); s->vio_blk = NULL;
+        if (s->vio_mtx) { DosCloseMutexSem(s->vio_mtx); s->vio_mtx = 0; }
+        /* 418 is what a terminal started from a non-desktop process (ssh, a
+         * detached job) gets: the Session Manager will not start a session
+         * for it. The pty path still works; only VIO hosting is lost. */
+        vio_notice(s, rc == 418 ? "the session manager refused to start the host "
+                                  "session (pmterminal was not started from the desktop)"
+                                : "the host session could not be started", (long)rc);
+        return 0;
+    }
+    s->vio_sid = sid;
+    s->child_pid = (int)pid;                /* ptyhost: forwards SIGWINCH to the shell */
+    /* Our slave must stay open until ptyhost has opened its own: with no slave
+     * holder in between the pty reports EOF and the reader thread quits
+     * (measured: a blank window). The session starts asynchronously. */
+    {   int waited, hidden = 0;
+        for (waited = 0; !s->vio_blk[3] && s->vio_blk[4] < 0x10 && waited < 5000; waited += 20)
+            DosSleep(20);
+        rdrlog("viohost: start rc / waited ms for attach", (int)rc, waited);
+        rdrlog("viohost: attached flag, ptyhost pid", s->vio_blk[3], (int)pid);
+        if (!s->vio_blk[3]) {               /* ptyhost failed or never ran: fall back */
+            static const char *const why[] = {
+                "ptyhost did not start", "ptyhost did not start", "ptyhost did not start",
+                "the installed LIBCN0.DLL has no pty support (openpts)",
+                "ptyhost could not open the terminal's pty",
+                "ptyhost could not start the shell" };
+            int code = s->vio_blk[4] >= 0x10 ? s->vio_blk[4] - 0x10 : 0;
+            DosStopSession(STOP_SESSION_SPECIFIED, sid);
+            s->vio_sid = 0; s->child_pid = 0;
+            DosFreeMem(pv); s->vio_blk = NULL;
+            if (s->vio_mtx) { DosCloseMutexSem(s->vio_mtx); s->vio_mtx = 0; }
+            vio_notice(s, code > 0 && code < 6 ? why[code]
+                          : "ptyhost did not attach within 5 seconds", code ? code : -1);
+            return 0;
+        }
+        if (s->vio_blk[5])
+            vio_notice(s, "VioRegister of the host subsystem failed", (long)s->vio_blk[5]);
+        for (waited = 0; waited < 2000 && !(hidden = vio_hide_switch_entry(s, pid)); waited += 50)
+            DosSleep(50);
+        rdrlog("viohost: Window List entry hidden, ms", hidden, waited);
+    }
+    return 1;
+}
+
+/* Open a pty, start the reader thread, and start the shell on the slave (through
+ * the VIO host when available, directly otherwise). Returns 1 on success.
+ * openpty() comes from the pty-enabled LIBC Next, which must be the system's
+ * libcn0.dll: loading a second copy beside it (LIBPATHSTRICT + BEGINLIBPATH)
+ * breaks kLIBC fork(). */
 static int session_start_shell(TermSession *s)
 {
     struct winsize ws;
@@ -1401,13 +1613,14 @@ static int session_start_shell(TermSession *s)
 
     memset(&ws, 0, sizeof ws);
     ws.ws_col = (unsigned short)s->cols; ws.ws_row = (unsigned short)s->rows;
-    if (openpty(&s->master, &s->slave, NULL, NULL, &ws) != 0) {
+    char ptyname[64];
+    if (openpty(&s->master, &s->slave, ptyname, NULL, &ws) != 0) {
         static const char failmsg[] = "\x1b[31mopenpty FAILED\x1b[0m\r\n";
         vterm_input_write(s->vt, failmsg, sizeof failmsg - 1);
         vterm_screen_flush_damage(s->vts);
         return 0;
     }
-    /* The MASTER is non-blocking (#34). Writes happen on the PM thread, and a
+    /* The MASTER is non-blocking. Writes happen on the PM thread, and a
      * blocking master is bounded but not instant: ptyWrite sleeps in 16 ms
      * slices up to PTY_WR_MASTER_SLICES (about a second) before giving up, which
      * would freeze the window whenever a full-screen app stopped draining. With
@@ -1424,9 +1637,7 @@ static int session_start_shell(TermSession *s)
         }
     }
 
-    /* No identity banner: a terminal that announces itself on every launch is test
-     * scaffolding, and this one said "bash on a real pty" long after that stopped
-     * being news (#73). The scrollback warning STAYS, and is not decoration -- a
+    /* No identity banner. The scrollback warning is not decoration -- a
      * failed ring allocation is otherwise completely silent, and the user would
      * just find that scrollback does nothing. */
     if (!s->sb) {
@@ -1442,29 +1653,19 @@ static int session_start_shell(TermSession *s)
     /* (the advisory runs after the shell is spawned -- see the end of this function) */
     /* The terminal sets ONLY what the terminal knows. TERM describes what WE
      * emulate, so the system cannot supply it and we must. Everything else comes
-     * from OS/2 (maintainer, 2026-09-26: "path and home should come from os/2").
-     *
-     * What was here before was strictly worse than the system's own values, and
-     * one of them was simply wrong:
-     *   HOME=/@unixroot/root  -- that directory does not exist. CONFIG.SYS sets
-     *                            HOME=C:\home\os2, which does. `cd ~` failing was
-     *                            entirely self-inflicted (#69).
-     *   PATH=...usr/bin;C:/os2 -- a cut-down copy. CONFIG.SYS already puts
-     *                            c:\usr\bin first and adds MPTN, 4OS2, watchcat
-     *                            and the rest, all of which we were throwing away.
-     *   PS1=[\W]\$            -- forcing a prompt overrides whatever the user's
-     *                            profile chose, and is why every screenshot showed
-     *                            an empty "[]#": \W had nothing to show. Let the
-     *                            shell decide; with no rc file bash uses its own
-     *                            default, which is a normal prompt. */
-    putenv("TERM=xterm");                     /* libvterm emulates xterm; entry verified on VM */
+     * from OS/2: HOME and PATH as CONFIG.SYS set them (a hard-coded HOME may not
+     * exist, and a hard-coded PATH drops whatever the system added), and no PS1,
+     * so the user's own profile -- or bash's default -- decides the prompt. */
+    putenv("TERM=xterm");                     /* libvterm emulates xterm */
+    if (session_start_viohost(s, ptyname, shell_for_session(s->shell_path, sizeof s->shell_path))) {
+        /* ptyhost holds the slave now (it opened it by name) */
+    } else
     {   /* Interactive bash. Point 0/1/2 at the slave across the spawn only, then
          * restore. dup() can fail (a PM app may not hold 0/1/2 open); guard each
          * save so a -1 is not fed back to dup2 -- restore by closing instead. */
         int o0 = dup(0), o1 = dup(1), o2 = dup(2);
         dup2(s->slave, 0); dup2(s->slave, 1); dup2(s->slave, 2);
-        /* -i, NOT -l. This was briefly `-l -i` and that was a mistake worth
-         * recording, because it is the kind that looks like an improvement:
+        /* -i, NOT -l:
          *
          *   bash -i    (interactive, non-login) reads ~/.bashrc
          *   bash -l -i (interactive LOGIN)      reads /etc/profile and the first
@@ -1472,10 +1673,8 @@ static int session_start_shell(TermSession *s)
          *                                       ~/.profile -- and NOT ~/.bashrc
          *
          * Measured both ways with a marker PS1 in ~/.bashrc: the non-login shell
-         * picked it up, the login shell did not. So adding -l silently disabled
-         * the very file the Create ~/.bashrc feature exists to write, and the
-         * maintainer found it the only way left -- by creating one and getting the
-         * same bare prompt back.
+         * picked it up, the login shell did not. -l would silently disable the
+         * very file the Create ~/.bashrc feature writes.
          *
          * Non-login is also the conventional default for a terminal emulator;
          * xfce4-terminal ships "Run command as login shell" OFF. If a login shell
@@ -1483,7 +1682,9 @@ static int session_start_shell(TermSession *s)
         {   const char *path = shell_for_session(s->shell_path, sizeof s->shell_path);
             const char *base = strrchr(path, '/');
             base = base ? base + 1 : path;
-            s->child_pid = spawnl(P_NOWAIT, path, base, "-i", (char *)0);
+            s->child_pid = shell_wants_dash_i(path)
+                         ? spawnl(P_NOWAIT, path, base, "-i", (char *)0)
+                         : spawnl(P_NOWAIT, path, base, (char *)0);
         }
         if (o0 >= 0) { dup2(o0, 0); close(o0); } else close(0);
         if (o1 >= 0) { dup2(o1, 1); close(o1); } else close(1);
@@ -1502,12 +1703,26 @@ static int session_start_shell(TermSession *s)
 }
 
 
-/* Ordered teardown of one session (fixes the reader-thread use-after-free):
+/* Is pid still running? The shell is our kLIBC child, but with the VIO host
+ * child_pid is ptyhost, a SESSION child: waitpid() answers ECHILD for it at
+ * once, which would read as "gone" and skip the process-tree kill. kill(pid, 0)
+ * asks LIBC's process table (then the kernel) instead. */
+static int pid_alive(pid_t pid)
+{
+    int st;
+    pid_t r = waitpid(pid, &st, WNOHANG);
+    if (r == 0)   return 1;                  /* our child, still running */
+    if (r == pid) return 0;                  /* our child, now reaped */
+    return kill(pid, 0) == 0;
+}
+
+/* Ordered teardown of one session (avoids a reader-thread use-after-free):
  *   1. Mark stopping. The bounded-select reader exits within one 200 ms slice on
  *      this flag alone -- no dependency on the child dying or on EOF.
  *   2. JOIN the reader (DosWaitThread): after it returns nothing can touch this
  *      session, its view->hwnd, or the master fd again.
- *   3. THEN hard-kill the child, close the master, free libvterm, free. */
+ *   3. THEN end the shell (SIGHUP, then the process tree if it lingers), close
+ *      the master, free libvterm, free. */
 static void session_close(TermSession *s)
 {
     if (!s) return;
@@ -1517,10 +1732,27 @@ static void session_close(TermSession *s)
         DosWaitThread(&tid, DCWW_WAIT);      /* reader exits on `stopping` */
         s->reader_tid = (TID)-1;
     }
-    if (s->child_pid > 0) {                  /* cooperative kill won't stop bash */
-        char pidstr[16];
-        snprintf(pidstr, sizeof pidstr, "%d", s->child_pid);
-        spawnl(P_WAIT, "C:/hardkill.exe", "hardkill", "-9", pidstr, (char *)0);
+    if (s->vio_sid) {                        /* ends ptyhost, the shell and its children */
+        DosStopSession(STOP_SESSION_SPECIFIED, s->vio_sid);
+        s->vio_sid = 0;
+    }
+    if (s->vio_blk) { DosFreeMem((PVOID)s->vio_blk); s->vio_blk = NULL; }
+    if (s->vio_mtx) { DosCloseMutexSem(s->vio_mtx); s->vio_mtx = 0; }
+    if (s->child_pid > 0) {
+        /* Ask first (SIGHUP, as closing a terminal does on Unix), then, if the
+         * shell is still there after half a second, end it and everything it
+         * started: many ported programs never act on a signal. */
+        int i;
+        pid_t pid = s->child_pid;
+        kill(-pid, SIGHUP);
+        kill(pid, SIGHUP);
+        for (i = 0; i < 10 && pid_alive(pid); i++)
+            DosSleep(50);
+        if (i == 10) {
+            DosKillProcess(DKP_PROCESSTREE, (PID)pid);
+            for (i = 0; i < 20 && pid_alive(pid); i++)
+                DosSleep(50);
+        }
         s->child_pid = 0;
     }
     if (s->view && s->view->hwnd)                /* no timer for a dead session */
@@ -1535,7 +1767,7 @@ static void session_close(TermSession *s)
 
 /* ------- input (WM_CHAR -> key bytes) ---------------------------------------- */
 /* Navigation/editing keys route through libvterm so encoding tracks the app
- * cursor/keypad mode and gains Ins/Del/PgUp/PgDn (SPEC #7); the output callback
+ * cursor/keypad mode and gains Ins/Del/PgUp/PgDn; the output callback
  * writes the encoded bytes to the master. Plain chars and control codes (which
  * PM already delivers correctly, e.g. Ctrl+C = 0x03) go straight to the master,
  * preserving the tested behaviour. */
@@ -1576,14 +1808,13 @@ static void session_on_char(TermSession *s, MPARAM mp1, MPARAM mp2)
         if (fs & KC_ALT)   mod |= VTERM_MOD_ALT;
         if (fs & KC_CTRL)  mod |= VTERM_MOD_CTRL;
 
-        /* Scrollback navigation (SPEC #1): Shift+PgUp/PgDn page, Shift+Home/End
+        /* Scrollback navigation: Shift+PgUp/PgDn page, Shift+Home/End
          * jump to the oldest line / the live screen. These chords are the
          * terminal's OWN, so they are always CONSUMED here and never delivered to
          * the application -- in the alt-screen (where scrollback is excluded) they
          * simply do nothing, rather than leaking a half-decoded `\e[5;2~` into a
          * full-screen editor. Plain PgUp/PgDn (no Shift) still reach the app below.
-         * KC_SHIFT = 0x0008 [DOC-IBM pmwin.h WM_CHAR key flags, os2ref
-         * pm-window-messaging.md]. */
+         * KC_SHIFT = 0x0008 [DOC-IBM pmwin.h WM_CHAR key flags]. */
         if (mod == VTERM_MOD_SHIFT && s->sb) {
             int page = s->rows > 1 ? s->rows - 1 : 1;
             switch (usvk) {
@@ -1594,7 +1825,7 @@ static void session_on_char(TermSession *s, MPARAM mp1, MPARAM mp2)
             default: break;
             }
         }
-        /* F1-F12 (SPEC #7): the OS/2 VK_F1..VK_F12 codes are contiguous, so map
+        /* F1-F12: the OS/2 VK_F1..VK_F12 codes are contiguous, so map
          * straight onto libvterm's VTERM_KEY_FUNCTION(1..12). libvterm emits the
          * xterm-style sequences (\eOP.. / \e[..~), honouring the app's mode, so
          * full-screen programs (vim, mc, nano) get their function keys.
@@ -1710,7 +1941,7 @@ static int font_resolve(HPS hps, const char *name, LONG pts_fixed,
     return 1;
 }
 
-/* Select v's font into hpsMem and set the cell size (SPEC #3). The default forces
+/* Select v's font into hpsMem and set the cell size. The default forces
  * a 9x16 char box (font_boxcx>0); a user-chosen font derives the cell from the
  * realised metrics: cellw = lMaxCharInc (fixed-pitch advance), cellh =
  * lMaxBaselineExt (line height), cbaseline = lMaxDescender. An OUTLINE font
@@ -1749,8 +1980,8 @@ static int font_draws_utf8(HPS hps)
     return apt[2].x == UTF8_PROBE_UNSET || apt[2].x == apt[1].x;
 }
 
-/* What face did GPI ACTUALLY bind, and did the UTF-8 probe pass? M6_FONTLOG=1
- * writes it to C:/fontlog.txt. font_draws_utf8() only asks whether the CODE PAGE
+/* What face did GPI ACTUALLY bind, and did the UTF-8 probe pass?
+ * PMTERM_DEBUG=font records it. font_draws_utf8() only asks whether the CODE PAGE
  * took -- it says nothing about WHOSE glyphs arrived -- so a substituted face
  * passes it and then draws every ASCII letter as something else. This records
  * the face name so that case is visible instead of inferred. */
@@ -1759,11 +1990,11 @@ static void fontlog(TermView *v, const char *where)
     static int on = -1;
     FONTMETRICS fm;
     FILE *f;
-    if (on < 0) on = getenv("M6_FONTLOG") ? 1 : 0;
+    if (on < 0) on = dbg_on("font");
     if (!on) return;
     memset(&fm, 0, sizeof fm);
     GpiQueryFontMetrics(v->hpsMem, sizeof fm, &fm);
-    f = fopen("C:/fontlog.txt", "a");
+    f = dbg_open();
     if (f) {
         fprintf(f, "%-8s asked='%s' cp=%u -> got face='%s' cp=%u utf8=%d "
                    "cell=%dx%d maxinc=%ld\n",
@@ -1870,7 +2101,6 @@ static int view_make_backbuffer(TermView *v, HPS hpsScreen, LONG cx, LONG cy)
     SIZEL sizl;
     BITMAPINFOHEADER2 bmp;
     LONG  bitcount = 24;
-    RECTL  rcl;
 
     view_free_backbuffer(v);
     if (cx < 1) cx = 1;  if (cy < 1) cy = 1;
@@ -1906,11 +2136,10 @@ static int view_make_backbuffer(TermView *v, HPS hpsScreen, LONG cx, LONG cy)
     /* RGB mode: GpiSetColor takes a literal 24-bit RGB rather than a table index
      * [IBM gpi3.txt:14078 "switched into RGB mode by ... LCOLF_RGB (no color array
      * is passed)"; LCOLF_RGB=3 os2emx.h:8698] -- so cells can carry 256/truecolour
-     * (SPEC #10) instead of only the 16 palette slots. */
+     * instead of only the 16 palette slots. */
     GpiCreateLogColorTable(v->hpsMem, 0L, LCOLF_RGB, 0L, 0L, NULL);
     view_realize_font(v);           /* select the font + set cellw/cellh/cbaseline */
 
-    rcl.xLeft = 0; rcl.yBottom = 0; rcl.xRight = cx; rcl.yTop = cy;
     { POINTL bl, tr; bl.x = 0; bl.y = 0; tr.x = cx - 1; tr.y = cy - 1;
       GpiSetColor(v->hpsMem, 0L); GpiMove(v->hpsMem, &bl);
       GpiBox(v->hpsMem, DRO_FILL, &tr, 0L, 0L); }
@@ -1918,12 +2147,12 @@ static int view_make_backbuffer(TermView *v, HPS hpsScreen, LONG cx, LONG cy)
 }
 
 /* Render the frontmost session's cell model into the back-buffer bitmap. */
-/* ---- selection & clipboard (SPEC Tier-1 #2) -------------------------------- */
+/* ---- selection & clipboard -------------------------------- */
 
 /* Pixel (window coords, PM y-up) -> display cell, clamped to the grid. Mirrors
  * view_render's placement: row r occupies y in [top-(r+1)*cellh, top-r*cellh-1]
  * with top = bmcy, and column c occupies x in [c*cellw, (c+1)*cellw-1] (cell size
- * is per-view + runtime since SPEC #3 fonts). */
+ * is per-view and changes with the font). */
 static void view_point_to_cell(TermView *v, LONG x, LONG y, int *pr, int *pc)
 {
     int rows = 1, cols = 1, r, c;
@@ -1935,7 +2164,7 @@ static void view_point_to_cell(TermView *v, LONG x, LONG y, int *pr, int *pc)
     *pr = r; *pc = c;
 }
 
-/* ---- mouse reporting to the application (SPEC Tier-2 #11) ------------------- */
+/* ---- mouse reporting to the application ------------------- */
 
 /* Shift held now? The xterm convention: Shift forces LOCAL selection even while
  * an app has mouse tracking on, so the user can still copy text out of mc/vim.
@@ -1978,6 +2207,52 @@ static void view_mouse_report(TermView *v, LONG x, LONG y, int vtbutton, int pre
     view_point_to_cell(v, x, y, &r, &c);
     vterm_mouse_move(v->cur->vt, r, c, pm_vt_mods());
     vterm_mouse_button(v->cur->vt, vtbutton, pressed ? 1 : 0, pm_vt_mods());
+}
+
+/* ---- mouse wheel ---------------------------------------------------------- *
+ * OS/2 has no standard wheel message (none in Toolkit 4.5 pmwin.h). What
+ * arrives depends on the mouse driver:
+ *   AMouse, registered      -> WM_MOUSEWHEEL_VERT (WM_USER+3111), mp1 high
+ *                              SHORT = -lines*120 for UP (AMouse pmwinmou.h;
+ *                              sign measured)
+ *   AMouse, unregistered    -> WM_VSCROLL SB_LINEUP/DOWN (handled below)
+ *   VirtualBox VBoxMouse.sys-> real Up/Down arrow keys injected into KBD$
+ *                              (IBM DDK mouse/scroll kbd.c); told apart
+ *                              from a keypress by its key-up already being
+ *                              queued with the SAME message time (86/86 notches
+ *                              measured; a real key's up came >= 12 ms later).
+ * All three end up in view_wheel(), which routes like xterm: scrollback at a
+ * normal screen, buttons 4/5 to a mouse-reporting app, arrow keys to a
+ * full-screen app on the alternate screen (less, man, nano). */
+#define WM_MOUSEWHEEL_VERT_AMOUSE  (WM_USER + 3111)
+
+static void wheel_register_amouse(HWND hwnd)
+{
+    HMODULE hmod; PFN pfn; CHAR fail[16];
+    if (DosLoadModule(fail, sizeof fail, (PSZ)"AMOUDLL", &hmod) != 0)
+        return;                                   /* no AMouse: nothing to do */
+    if (DosQueryProcAddr(hmod, 0, (PSZ)"WinRegisterForWheelMsg", &pfn) == 0)
+        ((BOOL (APIENTRY *)(HWND, ULONG))pfn)(hwnd, 0 /* AW_NONE: the client */);
+}
+
+/* lines > 0 = wheel up (toward older output). */
+static void view_wheel(TermView *v, int lines)
+{
+    TermSession *s = v ? v->cur : NULL;
+    int i, n = lines < 0 ? -lines : lines;
+    if (!s || !s->vt || !lines) return;
+    if (view_mouse_to_app(v)) {                  /* app tracks the mouse      */
+        POINTL pt;
+        WinQueryPointerPos(HWND_DESKTOP, &pt);
+        WinMapWindowPoints(HWND_DESKTOP, v->hwnd, &pt, 1);
+        for (i = 0; i < n; i++)
+            view_mouse_report(v, pt.x, pt.y, lines > 0 ? 4 : 5, 1);
+    } else if (s->altscreen) {                   /* full-screen app: arrows   */
+        for (i = 0; i < n; i++)
+            session_vt_key(s, lines > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN, VTERM_MOD_NONE);
+    } else {                                     /* the shell: scrollback     */
+        session_set_view(s, s->sb_view + lines);
+    }
 }
 
 /* Order the anchor/end pair into reading order (start <= end). */
@@ -2041,8 +2316,8 @@ static void view_copy_selection(TermView *v)
         eol = n;
         for (c = cs; c <= ce && c < MAXCOLS; c++) {
             /* CF_TEXT is text in the PROCESS code page, so the cell's codepoint is
-             * folded here rather than sent as UTF-8. Unchanged behaviour; a
-             * Unicode clipboard is its own question (tracker). */
+             * folded here rather than sent as UTF-8 (characters outside the
+             * code page become '?'). */
             char ch = (c < len) ? cp850_byte(line[c].ch) : ' ';
             buf[n++] = ch;
             if (ch != ' ') eol = n;            /* remember last non-space           */
@@ -2070,7 +2345,7 @@ static void view_copy_selection(TermView *v)
 
 /* Paste CF_TEXT into the pty. CF_TEXT lines end CR/LF; a terminal wants a bare
  * CR per line (as if Enter was pressed), so fold CRLF/LF -> CR. Bracketed paste
- * is a Tier-2 follow-up. The queried handle is valid only until WinCloseClipbrd,
+ * is not implemented. The queried handle is valid only until WinCloseClipbrd,
  * so copy it out first. */
 static void view_paste(TermView *v)
 {
@@ -2103,7 +2378,7 @@ static void view_paste(TermView *v)
     free(in); free(out);
 }
 
-/* ---- scrollback search (SPEC #13) ------------------------------------------ *
+/* ---- scrollback search ------------------------------------------ *
  * Line addressing: absolute line L in [0, sb_count) is a scrollback line (via
  * sb_line/sb_line_len, oldest=0); L in [sb_count, sb_count+rows) is live screen
  * row L-sb_count. Matches reuse the selection highlight so view_render draws them.
@@ -2218,7 +2493,7 @@ static void view_find_key(TermView *v, USHORT fs, USHORT usch, USHORT usvk)
     if (repaint) { view_render(v); if (v->hwnd) WinInvalidateRect(v->hwnd, NULL, FALSE); }
 }
 
-/* Apply colour scheme i (SPEC #4): copy its 16 RGBs into v->palette and, once
+/* Apply colour scheme i: copy its 16 RGBs into v->palette and, once
  * there is a window, repaint. Indexed cells (0..15) resolve through v->palette at
  * paint (col_resolve), so a repaint recolours them on screen and in scrollback;
  * 256/truecolour cells are absolute RGB and unaffected. At init (no hpsMem yet)
@@ -2271,8 +2546,8 @@ static void view_render(TermView *v)
             char  ch[8];       /* one glyph: up to 4 UTF-8 bytes */
             /* the cursor belongs to the live screen: hidden while scrolled back */
             int   is_cur = (s->sb_view == 0 && s->cur_vis && r == s->curr && c == s->curc);
-            int   sel = view_sel_has(v, r, c);               /* SPEC #2 selection    */
-            LONG  fg = col_resolve(v->palette, cp->fg);      /* -> 24-bit RGB (#10)  */
+            int   sel = view_sel_has(v, r, c);               /* inside the selection */
+            LONG  fg = col_resolve(v->palette, cp->fg);      /* -> 24-bit RGB  */
             LONG  bg = col_resolve(v->palette, cp->bg);
 
             /* Reverse video marks both cursor and selection; XOR so the cursor
@@ -2298,9 +2573,9 @@ static void view_render(TermView *v)
         }
     }
 
-    /* SPEC #13: the find bar -- a self-drawn status line overlaid on the bottom
+    /* the find bar -- a self-drawn status line overlaid on the bottom
      * cell row (like vim's :/). Purely visual, drawn after the cell loop; RGB
-     * mode (#10) so the colours are literal. */
+     * mode so the colours are literal. */
     if (v->find_active) {
         POINTL o, e; char buf[160]; int n;
         o.x = 0; o.y = 0;                           /* bottom-left of the client */
@@ -2324,8 +2599,7 @@ static void view_render(TermView *v)
  * (SHORT, low) + slast (SHORT, high); SBM_SETTHUMBSIZE mp1 = svisible (SHORT,
  * low) + stotal (SHORT, high), mp2 = reserved 0. Constants: pmwin.h
  * SBM_SETSCROLLBAR 0x01a0, SBM_SETTHUMBSIZE 0x01a6, FID_VERTSCROLL 0x8006
- * (os2ref pm-controls.md / pm-window-messaging.md; VM build compiles against
- * kLIBC's os2emx.h). The bar is the FRAME's child (FCF_VERTSCROLL), retrieved
+ * (kLIBC's os2emx.h). The bar is the FRAME's child (FCF_VERTSCROLL), retrieved
  * exactly as IBM shows -- `WinWindowFromID(hwndFrame, FID_VERTSCROLL)`
  * [DOC-IBM pmv2base.txt:6912-6917] -- each time rather than cached. SHORT range
  * is ample: SB_LINES + MAXROWS < 32767. */
@@ -2387,25 +2661,8 @@ static int view_add_session(TermView *v, TermSession *s)
     return v->nsess++;
 }
 
-/* Make session index `i` frontmost: re-fit to the window grid and repaint. The
- * tab-switch entry point (unused in v1 -- no tab UI yet). */
-static void view_select(TermView *v, int i)
-{
-    int rows, cols;
-    if (i < 0 || i >= v->nsess) return;
-    v->sel = i;
-    v->cur = v->sessions[i];
-    if (v->cur) {
-        view_grid(v, &rows, &cols);
-        session_resize(v->cur, rows, cols);
-        view_render(v);
-        WinInvalidateRect(v->hwnd, NULL, FALSE);
-        if (v->hwndFrame) WinSetWindowText(v->hwndFrame, v->cur->title);
-    }
-}
-
 /* ============================================================================ *
- *  Settings menu (SPEC #4) -- colour scheme + bold-as-bright, on the system menu
+ *  Settings menu -- colour scheme + bold-as-bright, on the system menu
  * ============================================================================ */
 
 /* Persist scheme + bold + menu-bar visibility + font to OS2.INI. The font is
@@ -2415,40 +2672,40 @@ static void view_select(TermView *v, int i)
  * against the live screen on load (font_needs_resolve). */
 static void view_save_prefs(TermView *v)
 {
-    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Scheme",
+    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Scheme",
                           (PSZ)schemes[v->scheme].name);
-    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"BoldBright",
+    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"BoldBright",
                           (PSZ)(v->bold_bright ? "1" : "0"));
-    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"MenuBar",
+    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"MenuBar",
                           (PSZ)(v->menubar_visible ? "1" : "0"));
-    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"CopyOnSel",
+    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"CopyOnSel",
                           (PSZ)(v->copy_on_sel ? "1" : "0"));
-    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Encoding",
+    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Encoding",
                           (PSZ)(v->enc_default == ENC_UTF8  ? "utf8"  :
                                 v->enc_default == ENC_CP850 ? "cp850" : "auto"));
-    /* SPEC #8: audible bell + scrollback size + a custom (edited) palette. */
-    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Bell",
+    /* audible bell + scrollback size + a custom (edited) palette. */
+    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Bell",
                           (PSZ)(v->bell_on ? "1" : "0"));
     {   char num[24];
         snprintf(num, sizeof num, "%d", v->sb_lines > 0 ? v->sb_lines : SB_LINES);
-        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Scrollback", (PSZ)num);
+        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Scrollback", (PSZ)num);
     }
     if (v->scheme_custom) {                  /* 16 space-separated 6-hex RGBs */
         char pal[16 * 7 + 1]; int i, o = 0;
         for (i = 0; i < 16; i++)
             o += snprintf(pal + o, sizeof pal - o, "%06lx ",
                           (unsigned long)(v->palette[i] & 0xFFFFFF));
-        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Palette", (PSZ)pal);
+        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Palette", (PSZ)pal);
     } else {
-        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Palette", NULL);
+        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Palette", NULL);
     }
     /* Old binary blob (carried lMatch) is dead -- clear it either way. */
-    PrfWriteProfileData(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Font", NULL, 0);
+    PrfWriteProfileData(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Font", NULL, 0);
     if (v->font_boxcx == 0) {               /* a user-chosen (metric-sized) font */
         char num[24];
-        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"FontFace",
+        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"FontFace",
                               (PSZ)v->font_fa.szFacename);
-        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"FontFamily",
+        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"FontFamily",
                               (PSZ)v->font_family);
         /* Store POINTS (a small int as a string), not the FIXED value. Reading a
          * stored 1048576 (=MAKEFIXED(16,0)) back via PrfQueryProfileInt did not
@@ -2457,11 +2714,11 @@ static void view_save_prefs(TermView *v)
          * behaviour, not a documented one; we sidestep it by storing "16" and
          * reading it back as a string + atol below, which is robust regardless. */
         snprintf(num, sizeof num, "%d", (int)(v->font_pts >> 16));
-        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"FontPts", (PSZ)num);
-        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"FontOutline",
+        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"FontPts", (PSZ)num);
+        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"FontOutline",
                               (PSZ)(v->font_outline ? "1" : "0"));
     } else {                                 /* default 9x16 box -> forget any font */
-        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"FontFace", NULL);
+        PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"FontFace", NULL);
     }
 }
 
@@ -2477,7 +2734,7 @@ static void view_sync_menu(TermView *v)
     }
     if (v->settings_menu)                     /* Terminal menu */
         WinCheckMenuItem(v->settings_menu, IDM_COPYSEL, (BOOL)(v->copy_on_sel != 0));
-    if (v->menu_enc) {                        /* Terminal > Character Encoding (#59) */
+    if (v->menu_enc) {                        /* Terminal > Character Encoding */
         int e = v->cur ? v->cur->enc_mode : v->enc_default;
         WinCheckMenuItem(v->menu_enc, IDM_ENC_AUTO,  (BOOL)(e == ENC_AUTO));
         WinCheckMenuItem(v->menu_enc, IDM_ENC_UTF8,  (BOOL)(e == ENC_UTF8));
@@ -2496,7 +2753,7 @@ static void view_menu_insert(HWND menu, USHORT style, USHORT id, HWND sub, const
     WinSendMsg(menu, MM_INSERTITEM, MPFROMP(&mi), MPFROMP((PSZ)(text ? text : "")));
 }
 
-/* Show or hide the action-bar menu (SPEC #4). Reparent it in/out of the frame and
+/* Show or hide the action-bar menu. Reparent it in/out of the frame and
  * WM_UPDATEFRAME so the frame reclaims/yields its row -- which resizes the client,
  * and the client's WM_SIZE re-fits the terminal grid. */
 static void view_show_menubar(TermView *v, int show)
@@ -2631,7 +2888,7 @@ static void view_zoom(TermView *v, int delta)
      * Order matters: realise the font FIRST so cellw/cellh reflect the new size,
      * then size the frame from the client rectangle those imply. WinCalcFrameRect
      * counts the frame's own controls rather than guessing at them -- the same
-     * mechanism as the default-size path (#25) -- and its rectangle is in SCREEN
+     * mechanism as the default-size path -- and its rectangle is in SCREEN
      * coordinates [DOC-IBM pm2.txt "WinCalcFrameRect - Remarks"].
      *
      * The WinSetWindowPos below raises WM_SIZE, which runs view_relayout and
@@ -2646,7 +2903,7 @@ static void view_zoom(TermView *v, int delta)
 }
 
 /* Terminal > Set Title... The title is normally driven by the running program
- * through OSC 0/2 (SPEC Tier-1 #5, scr_settermprop -> WinSetWindowText). This
+ * through OSC 0/2. This
  * pins a user-chosen one instead; the next OSC the program sends will still win,
  * which matches xfce4-terminal, where Set Title is likewise not a lock. */
 static MRESULT EXPENTRY settitle_proc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
@@ -2715,12 +2972,10 @@ static HWND view_make_drop(TermView *v)
 }
 
 /* The action bar, shaped like xfce4-terminal's: File / Edit / View / Terminal /
- * Help. SPEC.md measures this terminal against xfce4-terminal, and the previous
- * single "Terminal" pull-down held every command in one flat list, which is not
- * what that comparison means by a menu bar.
+ * Help, as xfce4-terminal has it.
  *
  * WHAT IS DELIBERATELY ABSENT. xfce's File menu is mostly tab commands and its
- * Tabs menu is entirely so; both wait on SPEC Tier-3 #15. "Paste Selection" is
+ * Tabs menu is entirely so, and there are no tabs yet. "Paste Selection" is
  * X11's primary selection and has no OS/2 equivalent. "Copy as HTML", "Show
  * Toolbar" and "Show Window Borders" have nothing behind them here. */
 static void view_build_menus(TermView *v, int menubar_on)
@@ -2815,7 +3070,7 @@ static void view_build_menus(TermView *v, int menubar_on)
     view_show_menubar(v, menubar_on);       /* apply initial visibility + sync checks */
 }
 
-/* ---- Font chooser (SPEC #3) ------------------------------------------------ *
+/* ---- Font chooser ------------------------------------------------ *
  * Re-realise the font at the current window size: rebuild the back buffer (which
  * runs view_realize_font -> fresh cellw/cellh/cbaseline), re-fit the pty grid to
  * the new cell size, and repaint. Shared by the chooser and any later change. */
@@ -2837,7 +3092,7 @@ static void view_relayout(TermView *v)
  * the only way back once a font has been chosen (a chosen font always uses
  * metric sizing); view_save_prefs then drops the persisted Font key. */
 /* THE default font, in exactly one place: System VIO at 10 points -- the classic
- * OS/2 text cell, measured 8x12 pels on WSeB 4.5 (#70).
+ * OS/2 text cell, measured 8x12 pels on WSeB 4.5.
  *
  * It cannot be selected the way the old Courier default was. That built a FATTRS
  * by NAME with FATTR_FONTUSE_TRANSFORMABLE and forced a char box, and System VIO
@@ -2928,8 +3183,8 @@ static void view_choose_font(TermView *v)
 }
 
 /* ============================================================================ *
- *  Preferences notebook (SPEC Tier-2 #8). Resource-based: the dialog templates
- *  live in os2term.rc (bound into the exe by wrc); this wires them to the view.
+ *  Preferences notebook. Resource-based: the dialog templates
+ *  live in pmterm.rc (bound into the exe by wrc); this wires them to the view.
  *  Colours/scheme/bold apply LIVE (the terminal is the preview); Cancel restores
  *  a snapshot taken on open. Behaviour toggles also apply live; scrollback size
  *  is next-launch. OK persists via view_save_prefs.
@@ -2937,7 +3192,7 @@ static void view_choose_font(TermView *v)
 typedef struct {                 /* snapshot for Cancel-restore */
     TermView *v;
     HWND page_colors, page_behavior; /* pages: focus target + read scrollback on OK */
-    HWND page_shell;                 /* Shell page: read the override on OK (#86)   */
+    HWND page_shell;                 /* Shell page: read the override on OK   */
     LONG palette[16];
     int  scheme, scheme_custom, bold_bright, copy_on_sel, menubar_visible, bell_on;
     LONG min_cx, min_cy;             /* the size the template laid out: the floor */
@@ -3090,7 +3345,7 @@ static MRESULT EXPENTRY prefs_behavior_proc(HWND hwnd, ULONG msg, MPARAM mp1, MP
     return WinDefDlgProc(hwnd, msg, mp1, mp2);
 }
 
-/* #14: PM does not auto-move keyboard focus into a notebook page's controls -- the
+/* PM does not auto-move keyboard focus into a notebook page's controls -- the
  * WC_NOTEBOOK keeps focus and swallows keys (Tab/type/Esc do nothing). Put focus on
  * the page's first tab-stop control so the page (and prefs_page_key's Enter/Esc
  * forwarding) actually receive keystrokes. [WinEnumDlgItem/EDI_FIRSTTABITEM
@@ -3103,7 +3358,7 @@ static void prefs_focus_page(HWND page)
     if (ctl) WinSetFocus(HWND_DESKTOP, ctl);
 }
 
-/* Shell page (#86). Shows WHERE the current shell came from, not just what it is,
+/* Shell page. Shows WHERE the current shell came from, not just what it is,
  * and keeps the startup-file offer next to it -- an rc file is only meaningful for
  * the shell that will actually run, and this terminal can end up on dash, which
  * never reads ~/.bashrc. */
@@ -3133,7 +3388,7 @@ static MRESULT EXPENTRY prefs_shell_proc(HWND hwnd, ULONG msg, MPARAM mp1, MPARA
     case WM_INITDLG: {
         char pref[CCHMAXPATH];
         WinSetWindowULong(hwnd, QWL_USER, (ULONG)PVOIDFROMMP(mp2));
-        PrfQueryProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Shell",
+        PrfQueryProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Shell",
                               (PSZ)"", pref, sizeof pref);
         WinSetDlgItemText(hwnd, IDC_SHPATH, (PSZ)pref);
         prefs_shell_refresh(hwnd);
@@ -3162,7 +3417,7 @@ static void prefs_shell_save(HWND page)
     char buf[CCHMAXPATH];
     if (!page) return;
     WinQueryDlgItemText(page, IDC_SHPATH, sizeof buf, (PSZ)buf);
-    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Shell",
+    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Shell",
                           buf[0] ? (PSZ)buf : NULL);
 }
 
@@ -3178,7 +3433,7 @@ static void prefs_shell_save(HWND page)
  * it sizes them to the page rectangle itself. Placing them by hand from
  * BKM_CALCPAGERECT was tried and measurably put them FURTHER from the page
  * rect than AUTOPAGESIZE did -- at WM_INITDLG the notebook has not laid itself
- * out yet, so there is no final page rectangle to ask for. See tracker #89. */
+ * out yet, so there is no final page rectangle to ask for. */
 static void prefs_relayout(HWND hwnd, PREFSNAP *sn)
 {
     HWND  book = WinWindowFromID(hwnd, IDC_NOTEBOOK);
@@ -3233,7 +3488,7 @@ static MRESULT EXPENTRY prefs_dlg_proc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM 
         TermView *v = (TermView *)PVOIDFROMMP(mp2);
         HWND book = WinWindowFromID(hwnd, IDC_NOTEBOOK);
 
-        /* #89: paint the notebook's page background the DIALOG colour.
+        /* paint the notebook's page background the DIALOG colour.
          *
          * IBM: "Notebook page background ... This color is set initially to
          * SYSCLR_PAGEBACKGROUND" [DOC-IBM pm5.txt "Changing Colors Using
@@ -3279,15 +3534,14 @@ static MRESULT EXPENTRY prefs_dlg_proc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM 
                 if (WinQueryWindowPos(hwnd, &sw0))
                     { sn->min_cx = sw0.cx; sn->min_cy = sw0.cy; }
             }
-            prefs_focus_page(cp);   /* #14: focus IN the front page, not the notebook */
+            prefs_focus_page(cp);   /* focus IN the front page, not the notebook */
         }
         return (MRESULT)TRUE;
     }
     case WM_WINDOWPOSCHANGED: {
-        /* A sizeable dialog is NEVER sent WM_SIZE. Measured here 2026-09-27:
-         * a WinSetWindowPos(...SWP_SIZE) on this dialog visibly grew the frame
-         * and delivered no WM_SIZE to this procedure at all, so the WM_SIZE
-         * handler this replaces was dead code from the day it was written.
+        /* A sizeable dialog is NEVER sent WM_SIZE. Measured: a
+         * WinSetWindowPos(...SWP_SIZE) on this dialog visibly grew the frame
+         * and delivered no WM_SIZE to this procedure at all.
          * PM posts WM_WINDOWPOSCHANGED instead, with mp1 pointing at TWO SWP
          * structures -- the new one, then the old one.
          *   [SRC xworkplace src/Treesize/treesize.c, case WM_WINDOWPOSCHANGED:
@@ -3351,7 +3605,7 @@ static MRESULT EXPENTRY prefs_dlg_proc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM 
         return mr;
     }
 
-    case WM_CONTROL:            /* #14: keep focus in the page across tab switches */
+    case WM_CONTROL:            /* keep focus in the page across tab switches */
         if (SHORT1FROMMP(mp1) == IDC_NOTEBOOK && SHORT2FROMMP(mp1) == BKN_PAGESELECTED) {
             HWND book = WinWindowFromID(hwnd, IDC_NOTEBOOK);
             ULONG np  = ((PPAGESELECTNOTIFY)PVOIDFROMMP(mp2))->ulPageIdNew;
@@ -3364,7 +3618,7 @@ static MRESULT EXPENTRY prefs_dlg_proc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM 
         if (id == DID_OK) {
             if (sn) {                                    /* commit scrollback (next launch) */
                 SHORT n = 0;
-                prefs_shell_save(sn->page_shell);   /* #86, next session */
+                prefs_shell_save(sn->page_shell);   /* applies from the next session */
                 if (sn->page_behavior &&
                     WinQueryDlgItemShort(sn->page_behavior, IDC_SCROLLBACK, &n, FALSE)) {
                     if (n < 100)     n = 100;
@@ -3403,7 +3657,7 @@ static MRESULT EXPENTRY prefs_dlg_proc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM 
     return WinDefDlgProc(hwnd, msg, mp1, mp2);
 }
 
-/* Open the modal Preferences notebook (SPEC #8). Also reads the scrollback-lines
+/* Open the modal Preferences notebook. Also reads the scrollback-lines
  * field on OK -- applied at the NEXT launch (the ring is fixed-size at create). */
 static void view_open_prefs(TermView *v)
 {
@@ -3416,7 +3670,7 @@ static void view_open_prefs(TermView *v)
     view_save_prefs(v);   /* ensure any live-applied changes persist */
 }
 
-/* SPEC #12: spawn another instance of ourselves -- a second independent PM
+/* spawn another instance of ourselves -- a second independent PM
  * terminal (its own frame + bash), inheriting our environment (so the
  * BEGINLIBPATH=C:\ptylib from runterm2.cmd carries over and readln8 resolves)
  * and reading the same OS2.INI settings. pib_pchcmd is our own fully-qualified
@@ -3480,7 +3734,7 @@ static MRESULT EXPENTRY FrameSubProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp
         if (id == IDM_ABOUT)     { view_about(v);                 return (MRESULT)0; }
         if (id == IDM_MKRC)      { view_offer_bashrc(v);           return (MRESULT)0; }
         if (id == IDM_ENC_AUTO || id == IDM_ENC_UTF8 || id == IDM_ENC_CP850) {
-            /* #59. Applies to the live session AND becomes the default for the
+            /* Applies to the live session AND becomes the default for the
              * next one. Any half-decoded sequence is dropped: it was being read
              * under the old rule, and carrying it into the new one would decode
              * its bytes two different ways. */
@@ -3517,6 +3771,7 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
 {
     TermView *v = (TermView *)WinQueryWindowULong(hwnd, QWL_USER);
 
+
     switch (msg) {
     case WM_CREATE: {
         TermSession *s;
@@ -3530,13 +3785,13 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
          * WM_CREATE and View > Default Font both go through it so they cannot
          * drift apart again. */
         view_default_font_fields(v);
-        {   /* A persisted user font (SPEC #3): stored as a FACE name + point size +
+        {   /* A persisted user font: stored as a FACE name + point size +
              * outline flag (never the device-specific lMatch). We load the name and
              * mark font_needs_resolve so the first view_realize_font rebinds it to a
              * physical font on THIS screen via font_resolve. Absent -> 9x16 default.
              * cellw/cellh stay default until the first WM_SIZE realises the font. */
             char face[FACESIZE];
-            PrfQueryProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"FontFace",
+            PrfQueryProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"FontFace",
                           (PSZ)"", face, sizeof face);
             if (face[0]) {
                 memset(&v->font_fa, 0, sizeof v->font_fa);
@@ -3545,45 +3800,48 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
                 {   /* points, stored as a string (see view_save_prefs: a FIXED size
                      * did not round-trip through PrfQueryProfileInt in testing) */
                     char pbuf[16];
-                    PrfQueryProfileString(HINI_USERPROFILE, (PSZ)"M6Term",
+                    PrfQueryProfileString(HINI_USERPROFILE, (PSZ)INI_APP,
                           (PSZ)"FontPts", (PSZ)"10", pbuf, sizeof pbuf);
                     v->font_pts = MAKEFIXED(atol(pbuf), 0);
                 }
                 v->font_outline = PrfQueryProfileInt(HINI_USERPROFILE,
-                          (PSZ)"M6Term", (PSZ)"FontOutline", 1L) ? 1 : 0;
-                PrfQueryProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"FontFamily",
+                          (PSZ)INI_APP, (PSZ)"FontOutline", 1L) ? 1 : 0;
+                PrfQueryProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"FontFamily",
                           (PSZ)face, v->font_family, sizeof v->font_family);
                 v->font_boxcx = 0; v->font_boxcy = 0;
                 v->font_needs_resolve = 1;
             }
         }
-        {   /* Initial colour scheme + bold-as-bright: env M6_SCHEME (test hook)
-             * overrides OS2.INI; else OS2.INI; else defaults (MS-DOS, bold on).
-             * Set BEFORE session_create -- its snapshot reads palette + bold. */
-            char sbuf[40]; const char *env = getenv("M6_SCHEME");
-            if (!env) PrfQueryProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Scheme",
+        {   /* Initial colour scheme + bold-as-bright from OS2.INI, else the
+             * defaults (MS-DOS, bold on). Set BEFORE session_create -- its
+             * snapshot reads palette + bold. */
+            char sbuf[40];
+            PrfQueryProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Scheme",
                           (PSZ)"MS-DOS", sbuf, sizeof sbuf);
-            v->bold_bright = PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)"M6Term",
+            v->bold_bright = PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)INI_APP,
                           (PSZ)"BoldBright", 1L) ? 1 : 0;
-            v->copy_on_sel = PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)"M6Term",
-                          (PSZ)"CopyOnSel", 0L) ? 1 : 0;   /* SPEC #14, default off */
-            v->bell_on  = PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)"M6Term",
-                          (PSZ)"Bell", 1L) ? 1 : 0;        /* SPEC #8, default on  */
-            {   /* #59: input encoding. Read BEFORE session_create, which copies it. */
+            v->copy_on_sel = PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)INI_APP,
+                          (PSZ)"CopyOnSel", 0L) ? 1 : 0;   /* default off */
+            v->bell_on  = PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)INI_APP,
+                          (PSZ)"Bell", 1L) ? 1 : 0;        /* default on  */
+            v->wheel_keys = PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)INI_APP,
+                          (PSZ)"WheelFromKeys", 1L) ? 1 : 0; /* default on */
+            wheel_register_amouse(hwnd);
+            {   /* input encoding. Read BEFORE session_create, which copies it. */
                 char ebuf[16];
-                PrfQueryProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Encoding",
+                PrfQueryProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Encoding",
                                       (PSZ)"auto", ebuf, sizeof ebuf);
                 v->enc_default = !strcmp(ebuf, "utf8")  ? ENC_UTF8 :
                                  !strcmp(ebuf, "cp850") ? ENC_CP850 : ENC_AUTO;
             }
-            v->sb_lines = (int)PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)"M6Term",
+            v->sb_lines = (int)PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)INI_APP,
                           (PSZ)"Scrollback", (LONG)SB_LINES);   /* read before session_create */
             if (v->sb_lines < 100) v->sb_lines = 100;
             if (v->sb_lines > 30000) v->sb_lines = 30000;
-            view_set_scheme(v, scheme_by_name(env ? env : sbuf));
-            {   /* SPEC #8: a persisted custom (edited) palette overrides the scheme. */
+            view_set_scheme(v, scheme_by_name(sbuf));
+            {   /* a persisted custom (edited) palette overrides the scheme. */
                 char pal[16 * 7 + 8];
-                if (PrfQueryProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Palette",
+                if (PrfQueryProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Palette",
                                           (PSZ)"", pal, sizeof pal) > 6) {
                     int i; char *p = pal;
                     for (i = 0; i < 16 && *p; i++) {
@@ -3600,13 +3858,12 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
         if (!s) return (MRESULT)TRUE;
         view_add_session(v, s);
         v->sel = 0; v->cur = s;
-        /* One path. The "backend bound at spawn" of M6_DESIGN.md section 7 is
-         * gone with the VIO half (parked on branch vio-hosting, 2026-09-24):
-         * CMD.EXE works over the pty, so there is nothing to choose between. */
+        /* One path for every program: stream programs and full-screen VIO
+         * programs both arrive over the pty (see session_start_viohost). */
         session_start_shell(s);
-        {   /* SPEC #4: action-bar "Terminal" menu + a system-menu "Menu bar"
+        {   /* action-bar "Terminal" menu + a system-menu "Menu bar"
              * toggle. Bar shown by default; OS2.INI remembers the choice. */
-            int menubar_on = PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)"M6Term",
+            int menubar_on = PrfQueryProfileInt(HINI_USERPROFILE, (PSZ)INI_APP,
                              (PSZ)"MenuBar", 1L) ? 1 : 0;
             v->old_frame_proc = WinSubclassWindow(v->hwndFrame, FrameSubProc);
             view_build_menus(v, menubar_on);
@@ -3617,6 +3874,15 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
     case WM_SIZE: {
         int cx = SHORT1FROMMP(mp2), cy = SHORT2FROMMP(mp2);
         int cols, rows;
+        /* minimizing shrinks the client to a few pels. Re-fitting the grid
+         * to that (6x4) told the shell to reflow, and libvterm truncated every
+         * line on screen and in scrollback to 6 columns -- content destroyed,
+         * not just hidden. A minimized terminal keeps its grid, as xterm does;
+         * the WM_SIZE on restore brings the real size back.
+         * WS_MINIMIZED [pmwin.h:287], QWL_STYLE [pmwin.h:802]. */
+        if (v && v->hwndFrame
+            && (WinQueryWindowULong(v->hwndFrame, QWL_STYLE) & WS_MINIMIZED))
+            return (MRESULT)FALSE;
         if (v) {
             HPS hps = WinGetPS(hwnd);            /* screen PS for format + blit-compat */
             view_make_backbuffer(v, hps, cx, cy);
@@ -3639,6 +3905,15 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
         WinInvalidateRect(hwnd, NULL, FALSE);    /* WM_PAINT will blit the buffer */
         return (MRESULT)FALSE;
     }
+
+    case WM_MOUSEWHEEL_VERT_AMOUSE:               /* AMouse, registered */
+        if (v) {
+            SHORT d = (SHORT)SHORT2FROMMP(mp1);       /* -120 per line UP       */
+            int lines = -d / 120;
+            if (!lines && d) lines = d < 0 ? 1 : -1;
+            view_wheel(v, lines);
+        }
+        return (MRESULT)0;
 
     case WM_VSCROLL: {
         /* From the frame's FID_VERTSCROLL bar: "If the scroll bar is a frame
@@ -3688,12 +3963,23 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
         if (v) view_offer_bashrc(v);
         return (MRESULT)0;
 
+    case WM_APP_CHILDEXIT: {                  /* the shell exited        */
+        TermSession *s = (TermSession *)PVOIDFROMMP(mp1);
+        int i, live = 0;
+        if (v) for (i = 0; i < v->nsess; i++) if (v->sessions[i] == s) { live = 1; break; }
+        /* One session per window today, so its shell ending ends the window --
+         * the same path as the close button. With tabs this would close only
+         * that tab. */
+        if (live && v->hwndFrame)
+            WinPostMsg(v->hwndFrame, WM_CLOSE, 0, 0);
+        return (MRESULT)0;
+    }
+
     case WM_APP_FIT:
         /* First layout only: main() sized the frame before any font existed, from
-         * the CELLW/CELLH constants, and those describe whatever the default font
-         * used to be -- when the default became System VIO 10 (8x12) the opening
-         * window held 90x33 instead of 80x25. The font is realised by now, so fit
-         * the frame to the cell it actually produced. */
+         * the CELLW/CELLH constants, which need not match the default font (with
+         * System VIO 10, 8x12, the window would open at 90x33 instead of 80x25).
+         * The font is realised by now, so fit the frame to its real cell. */
         if (v) view_fit_frame_to_grid(v, 25, 80);
         return (MRESULT)0;
 
@@ -3724,16 +4010,16 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
         return (MRESULT)FALSE;
     }
 
-    /* ---- mouse selection (SPEC Tier-1 #2) -------------------------------- */
+    /* ---- mouse selection -------------------------------- */
     case WM_BUTTON1DOWN:
         if (v) {
             LONG x = (LONG)(SHORT)SHORT1FROMMP(mp1), y = (LONG)(SHORT)SHORT2FROMMP(mp1);
             WinSetFocus(HWND_DESKTOP, hwnd);         /* clicking focuses for keys   */
             WinSetCapture(HWND_DESKTOP, hwnd);       /* keep moves + the up event   */
-            if (view_mouse_to_app(v)) {              /* app tracking on (SPEC #11)  */
+            if (view_mouse_to_app(v)) {              /* app tracking on  */
                 view_mouse_report(v, x, y, 1, 1);
                 v->mouse_app_drag = 1;
-            } else {                                 /* local selection (SPEC #2)   */
+            } else {                                 /* local selection   */
                 int r, c;
                 view_point_to_cell(v, x, y, &r, &c);
                 v->sel_ar = v->sel_cr = r; v->sel_ac = v->sel_cc = c;
@@ -3763,7 +4049,7 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
         break;                                       /* default sets the pointer    */
 
     case WM_BUTTON1UP:
-        if (v && v->mouse_app_drag) {                /* release to the app (SPEC #11)*/
+        if (v && v->mouse_app_drag) {                /* release to the app*/
             view_mouse_report(v, (LONG)(SHORT)SHORT1FROMMP(mp1),
                                  (LONG)(SHORT)SHORT2FROMMP(mp1), 1, 0);
             v->mouse_app_drag = 0;
@@ -3776,11 +4062,11 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
             if (v->sel_ar == v->sel_cr && v->sel_ac == v->sel_cc)
                 view_clear_selection(v);              /* a plain click: no selection */
             else if (v->copy_on_sel)
-                view_copy_selection(v);               /* SPEC #14: auto-copy         */
+                view_copy_selection(v);               /* auto-copy         */
         }
         return (MRESULT)TRUE;
 
-    case WM_BUTTON2DOWN:                              /* right: app (#11) else copy (#2)*/
+    case WM_BUTTON2DOWN:                              /* right: app else copy*/
         if (view_mouse_to_app(v)) {
             view_mouse_report(v, (LONG)(SHORT)SHORT1FROMMP(mp1),
                                  (LONG)(SHORT)SHORT2FROMMP(mp1), 3, 1);
@@ -3818,7 +4104,7 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
             USHORT fs   = SHORT1FROMMP(mp1);          /* KC_* flags                  */
             USHORT usch = SHORT1FROMMP(mp2);          /* character code              */
             USHORT usvk = SHORT2FROMMP(mp2);          /* virtual-key code            */
-            /* SPEC #13: Ctrl+Shift+F opens scrollback search (Ctrl+F alone still
+            /* Ctrl+Shift+F opens scrollback search (Ctrl+F alone still
              * reaches bash as ^F). On this PM build a Ctrl+letter arrives without
              * KC_CHAR, the letter (or its C0 code) in usch -- accept f/F/^F. */
             if (!(fs & KC_KEYUP) && (fs & KC_CTRL) && (fs & KC_SHIFT) && !(fs & KC_ALT)
@@ -3826,12 +4112,28 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
                 view_find_enter(v);
                 return (MRESULT)TRUE;
             }
-            /* SPEC #13: while the find bar is up, keys drive the search, not bash. */
+            /* while the find bar is up, keys drive the search, not bash. */
             if (v->find_active) {
                 if (!(fs & KC_KEYUP)) view_find_key(v, fs, usch, usvk);
                 return (MRESULT)TRUE;
             }
-            /* Zoom accelerators (#71). Ctrl+plus / Ctrl+minus / Ctrl+0, matching
+            /* an Up/Down whose key-up is already queued with the same
+             * message time is a VBoxMouse wheel notch, not a keypress. */
+            if (v->wheel_keys && !(fs & KC_KEYUP) && (fs & KC_VIRTUALKEY)
+                && (usvk == VK_UP || usvk == VK_DOWN)
+                && !(fs & (KC_SHIFT | KC_CTRL | KC_ALT))) {
+                HAB  hab = WinQueryAnchorBlock(hwnd);
+                QMSG q;
+                if (WinPeekMsg(hab, &q, hwnd, WM_CHAR, WM_CHAR, PM_NOREMOVE)
+                    && (SHORT1FROMMP(q.mp1) & KC_KEYUP)
+                    && SHORT2FROMMP(q.mp2) == usvk
+                    && q.time == WinQueryMsgTime(hab)) {
+                    WinPeekMsg(hab, &q, hwnd, WM_CHAR, WM_CHAR, PM_REMOVE);
+                    view_wheel(v, usvk == VK_UP ? 1 : -1);
+                    return (MRESULT)TRUE;
+                }
+            }
+            /* Zoom accelerators. Ctrl+plus / Ctrl+minus / Ctrl+0, matching
              * xfce4-terminal. ACCEPT BOTH SPELLINGS OF EACH: "Ctrl+plus" is
              * Ctrl+equals on most layouts and only reaches us as '+' when Shift
              * is also down, so taking just one of the pair loses roughly half the
@@ -3844,7 +4146,7 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
                 if (c == '-' || c == '_') { view_zoom(v, -1); return (MRESULT)TRUE; }
                 if (c == '0')             { view_zoom(v,  0); return (MRESULT)TRUE; }
             }
-            /* Ctrl+Ins = copy, Shift+Ins = paste (SPEC #2), handled at the view. */
+            /* Ctrl+Ins = copy, Shift+Ins = paste, handled at the view. */
             if (!(fs & KC_KEYUP) && (fs & KC_VIRTUALKEY) && usvk == VK_INSERT) {
                 if (fs & KC_CTRL)  { view_copy_selection(v); return (MRESULT)TRUE; }
                 if (fs & KC_SHIFT) { view_paste(v);          return (MRESULT)TRUE; }
@@ -3875,7 +4177,7 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
     case WM_DESTROY:
         if (v) {
             int i;
-            {   /* SPEC #9: remember the window rect for next launch. Skip a
+            {   /* remember the window rect for next launch. Skip a
                  * minimized/maximized close so we don't persist the icon/maxed
                  * rect over a good restore size. Frame is still queryable here
                  * (children get WM_DESTROY before the frame itself). */
@@ -3886,7 +4188,7 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
                     char g[48];
                     snprintf(g, sizeof g, "%d %d %d %d",
                              (int)swp.x, (int)swp.y, (int)swp.cx, (int)swp.cy);
-                    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)"M6Term",
+                    PrfWriteProfileString(HINI_USERPROFILE, (PSZ)INI_APP,
                                           (PSZ)"Geometry", (PSZ)g);
                 }
             }
@@ -3903,14 +4205,14 @@ MRESULT EXPENTRY TermWndProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
 
 int main(void)
 {
-    static CHAR clsClient[] = "M6TERM";
+    static CHAR clsClient[] = "PMTERM";
     HAB  hab;
     HMQ  hmq;
     HWND hwndFrame, hwndClient;
     QMSG qmsg;
     ULONG fl = FCF_TITLEBAR | FCF_SYSMENU | FCF_SIZEBORDER | FCF_MINMAX |
                FCF_SHELLPOSITION | FCF_TASKLIST |
-               FCF_VERTSCROLL;                   /* scrollback bar (SPEC #1); 0x40 in os2emx.h:5937 */
+               FCF_VERTSCROLL;                   /* scrollback bar; 0x40 in os2emx.h:5937 */
     LONG  cxsb;
 
     hab = WinInitialize(0);
@@ -3918,19 +4220,15 @@ int main(void)
     WinRegisterClass(hab, clsClient, TermWndProc, CS_SIZEREDRAW, sizeof(PVOID));
     /* WS_VISIBLE. IBM suggests hiding the frame while calculating a client rect
      * ["WinCalcFrameRect - Remarks"], which would also avoid the brief resize as
-     * the frame snaps to the calculated size. Creating it hidden was tried and
-     * backed out, but NOT because it was shown to be wrong: a font-substitution
-     * fault appeared on the test machine at the same time, and an A/B against the
-     * previous build reproduced that fault with WS_VISIBLE too, so the hidden
-     * path is simply UNVALIDATED rather than disproved (tracker). Left visible
-     * because that is the shape every earlier release was tested in. */
+     * the frame snaps to the calculated size. Creating it hidden has not been
+     * validated, so the frame is created visible, the way it has been tested. */
     hwndFrame = WinCreateStdWindow(HWND_DESKTOP, WS_VISIBLE, &fl, clsClient,
                                    "pmterminal", 0L, 0, 0, &hwndClient);
     /* Keep an 80-column client: the frame sizes its scroll bar from the system
      * value SV_CXVSCROLL and hangs it on the right edge [DOC-IBM pmv2base.txt:6889];
      * SV_CXVSCROLL = 22 (os2emx.h:7986). */
     cxsb = WinQuerySysValue(HWND_DESKTOP, SV_CXVSCROLL);
-    {   /* SPEC #9: restore the saved window geometry if present and on-screen,
+    {   /* restore the saved window geometry if present and on-screen,
          * else the default 80x25 client. Sanity-gate against a stale/off-screen
          * rect (a smaller desktop, etc.) so we never open where the user can't
          * reach the title bar. Coords stored as "x y cx cy" (small ints -> string,
@@ -3938,7 +4236,7 @@ int main(void)
         char g[48]; int gx, gy, gcx, gcy;
         LONG dcx = WinQuerySysValue(HWND_DESKTOP, SV_CXSCREEN);
         LONG dcy = WinQuerySysValue(HWND_DESKTOP, SV_CYSCREEN);
-        PrfQueryProfileString(HINI_USERPROFILE, (PSZ)"M6Term", (PSZ)"Geometry",
+        PrfQueryProfileString(HINI_USERPROFILE, (PSZ)INI_APP, (PSZ)"Geometry",
                               (PSZ)"", g, sizeof g);
         if (sscanf(g, "%d %d %d %d", &gx, &gy, &gcx, &gcy) == 4
             && gcx > 50 && gcy > 50 && gcx <= (int)dcx && gcy <= (int)dcy
@@ -3955,17 +4253,15 @@ int main(void)
         }
         else {
             /* Size the frame from the CLIENT rectangle we actually want, rather
-             * than guessing the chrome. The old code added a literal +20 (and
-             * +40) for the border and title bar; whatever the real chrome is,
-             * the client came out wider than 80 cells, so view_grid's floor
-             * reported 81 columns and every full-screen app laid out one column
-             * into space that was not there (#25).
+             * than guessing the chrome: a guessed border/title allowance makes
+             * the client wider than 80 cells, view_grid's floor then reports 81
+             * columns, and every full-screen app lays out one column into space
+             * that is not there.
              *
              * WinCalcFrameRect answers exactly this: it sends WM_CALCFRAMERECT
              * to the frame, so the frame's OWN controls -- title bar, menu bar,
              * and the FCF_VERTSCROLL scroll bar -- are COUNTED rather than
-             * estimated, which is also why cxsb no longer has to be added by
-             * hand. The rectangle must be in SCREEN coordinates
+             * estimated, so cxsb does not have to be added by hand. The rectangle must be in SCREEN coordinates
              * [DOC-IBM pm2.txt "WinCalcFrameRect - Remarks"]. */
             RECTL rcl;
             rcl.xLeft = 0; rcl.yBottom = 0;

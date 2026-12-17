@@ -1,19 +1,19 @@
-/* cp850.h -- CP850 (the OS/2 default code page here) high half -> Unicode.
+/* cp850.h -- CP850 high half -> Unicode.
  *
- * WHY THIS EXISTS. A hosted VIO program writes CELL BYTES in the session's code
- * page; libvterm speaks Unicode. Without a mapping, libvterm's non-UTF-8 path
- * treats a byte >= 0x80 as GR and strips the high bit outright --
- * encoding.c:decode_usascii does `c = bytes[*pos] ^ is_gr` -- so tedit's
- * 0xCD box-drawing rule rendered as 0x4D, the letter 'M' (tracker #50).
+ * WHY THIS EXISTS. OS/2's own command-line tools write bytes in code page 850;
+ * libvterm speaks Unicode. Without a mapping, libvterm's non-UTF-8 path treats
+ * a byte >= 0x80 as GR and strips the high bit outright -- encoding.c's
+ * decode_usascii does `c = bytes[*pos] ^ is_gr` -- so a 0xCD box-drawing rule
+ * would render as 0x4D, the letter 'M'.
  *
  * PROVENANCE: generated from Python's `cp850` codec, which implements the
  * Unicode Consortium's CP850.TXT mapping. Regenerate with:
  *     python3 -c "print([hex(ord(bytes([b]).decode('cp850'))) for b in range(0x80,0x100)])"
  * Index with (byte - 0x80); bytes below 0x80 are ASCII and need no table.
  *
- * NOT the whole story: the session's code page is queryable (VioGetCp) and a
- * program may change it. This table is the common case, not a substitute for
- * asking -- see #50 for that follow-up.
+ * Used for the terminal's CP850 input encoding and for fonts that cannot draw
+ * UTF-8. (Full-screen VIO programs are translated by vhsub.dll using the
+ * session's actual code page.)
  */
 #ifndef CP850_H
 #define CP850_H
