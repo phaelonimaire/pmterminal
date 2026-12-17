@@ -1,4 +1,4 @@
-From 7c15edd9eda8812e133da0b6c171161c31e8c431 Mon Sep 17 00:00:00 2001
+From 86ef134743edc03b5bf94a16f4b2d5cabb257c85 Mon Sep 17 00:00:00 2001
 From: phaelonimaire <phaelonimaire@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 16:12:54 -0500
 Subject: [PATCH 7/9] getpass: Turn off echo on a pseudo-terminal, and stop at
@@ -10,9 +10,10 @@ enough. On a pty, echo belongs to the line discipline, which has already
 echoed each key by the time getch() reads it. Every program that asks for a
 password through getpass() -- including the OS/2 port of OpenSSH, whose
 readpassphrase() calls it for every no-echo prompt -- showed the password on
-the screen. When stdin is a pty, clear ECHO and ECHONL for the duration of
-the prompt and restore the previous settings afterwards, as POSIX getpass()
-does.
+the screen. Clear ECHO and ECHONL for the duration of the prompt on the pty
+getch() reads its keys from -- the first pty slave on fd 0, 1 or 2, so also
+when stdin is redirected -- and restore the previous settings afterwards, as
+POSIX getpass() does.
 
 Also end the read on EOF. getch() returns -1 at end of input, which the
 loop stored as a character and read again, forever: on a pty, Ctrl-D at a
@@ -20,14 +21,14 @@ password prompt (or the terminal going away) left the program spinning.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- src/emx/src/lib/misc/getpass2.c | 25 +++++++++++++++++++++++--
- 1 file changed, 23 insertions(+), 2 deletions(-)
+ src/emx/src/lib/misc/getpass2.c | 37 +++++++++++++++++++++++++++++++--
+ 1 file changed, 35 insertions(+), 2 deletions(-)
 
 diff --git a/src/emx/src/lib/misc/getpass2.c b/src/emx/src/lib/misc/getpass2.c
-index ad36264..c6e2876 100644
+index ad36264..b4264c2 100644
 --- a/src/emx/src/lib/misc/getpass2.c
 +++ b/src/emx/src/lib/misc/getpass2.c
-@@ -7,11 +7,30 @@
+@@ -7,11 +7,42 @@
  #include <conio.h>
  #include <unistd.h>
  #include <pwd.h>
@@ -41,24 +42,36 @@ index ad36264..c6e2876 100644
 +  int restore = 0;
 +  struct termios tio_old, tio;
 +  PLIBCFH pFH;
++  int fd = 0;
 +
 +  /* On a pseudo-terminal, echo belongs to the pty's line discipline, not to
 +     the keyboard read below (getch() does not echo, but the pty already has
 +     by the time the character is read). Turn ECHO off for the duration, as
-+     POSIX getpass() does, or the password appears on the screen. */
-+  pFH = __libc_FH (0);
++     POSIX getpass() does, or the password appears on the screen. getch()
++     reads the first pty slave on fd 0, 1 or 2 (sys/__read_kbd.c), so that is
++     the fd whose echo is turned off; fgetc(stdin) reads fd 0. */
++  if (kbd)
++    for (fd = 0; fd <= 2; fd++)
++      {
++        unsigned id;
++        int fMaster;
++        if (__libc_ptyPackInfo (__libc_FH (fd), &id, &fMaster) == 0
++            && !fMaster)
++          break;
++      }
++  pFH = fd <= 2 ? __libc_FH (fd) : NULL;
 +  if (pFH && pFH->pOps && pFH->pOps->enmType == enmFH_Pty
-+      && tcgetattr (0, &tio_old) == 0)
++      && tcgetattr (fd, &tio_old) == 0)
 +    {
 +      tio = tio_old;
 +      tio.c_lflag &= ~(ECHO | ECHONL);
-+      if (tcsetattr (0, TCSAFLUSH, &tio) == 0)
++      if (tcsetattr (fd, TCSAFLUSH, &tio) == 0)
 +        restore = 1;
 +    }
  
    fputs (prompt, stderr);
    fflush (stderr);
-@@ -19,8 +38,8 @@ char *_getpass2 (const char *prompt, int kbd)
+@@ -19,8 +50,8 @@ char *_getpass2 (const char *prompt, int kbd)
    for (;;)
      {
        c = (kbd ? getch () : fgetc (stdin));
@@ -69,12 +82,12 @@ index ad36264..c6e2876 100644
        if (c == '\b' || c == 127)
          {
            if (i > 0) --i;
-@@ -31,6 +50,8 @@ char *_getpass2 (const char *prompt, int kbd)
+@@ -31,6 +62,8 @@ char *_getpass2 (const char *prompt, int kbd)
          pbuf[i++] = (char)c;
      }
    pbuf[i] = 0;
 +  if (restore)
-+    tcsetattr (0, TCSAFLUSH, &tio_old);
++    tcsetattr (fd, TCSAFLUSH, &tio_old);
    fputs ("\r\n", stderr);
    fflush (stderr);
    return pbuf;

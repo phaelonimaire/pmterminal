@@ -1,4 +1,4 @@
-From fa6db4b9aaf47a89d6cc696d554fd1f6c0ecfc2b Mon Sep 17 00:00:00 2001
+From 52a570e1a547bbd121a7bef6a001d3b979644883 Mon Sep 17 00:00:00 2001
 From: phaelonimaire <phaelonimaire@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 11:13:48 -0500
 Subject: [PATCH 6/9] ttyname: Name pty descriptors
@@ -15,22 +15,20 @@ fatal.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- src/emx/src/lib/sys/__ttyname.c | 18 +++++++++++++++---
- 1 file changed, 15 insertions(+), 3 deletions(-)
+ src/emx/src/lib/sys/__ttyname.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
 
 diff --git a/src/emx/src/lib/sys/__ttyname.c b/src/emx/src/lib/sys/__ttyname.c
-index 62a7e0b..7c4fe45 100644
+index 62a7e0b..d002482 100644
 --- a/src/emx/src/lib/sys/__ttyname.c
 +++ b/src/emx/src/lib/sys/__ttyname.c
-@@ -1,10 +1,22 @@
+@@ -1,10 +1,20 @@
  #include "libc-alias.h"
  #include <stdlib.h>
 +#include <errno.h>
  #include <emx/syscalls.h>
++#include <emx/io.h>             /* __libc_ptyTTYName */
  
-+/* Implemented in sys/pty.c: names a pty (master or slave) fd "/dev/pty/<id>". */
-+extern int __libc_ptyTTYName (int handle, char *buf, size_t buf_size);
-+
 +/* Return 0 (name in buf) on success, non-zero on failure -- io/ttyname.c returns
 + * the buffer iff this returns 0, else NULL. A pty slave/master fd now has a
 + * name (the one openpty() handed out). A physical OS/2 console fd has no Unix tty

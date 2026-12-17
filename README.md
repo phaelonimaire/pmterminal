@@ -79,7 +79,7 @@ locked by then).
 
 **LIBC version:** LIBC Next **0.1.15** (bitwiseworks master `a505565`) plus the pty series:
 every 0.1.14 and 0.1.15 export at its usual ordinal, with the pty functions appended at
-2036–2041. It can replace a 0.1.14 or 0.1.15 system libc; the installer refuses anything
+2036–2042. It can replace a 0.1.14 or 0.1.15 system libc; the installer refuses anything
 newer. Stop yum replacing it (`exclude=libc` in the `[main]` section of
 `/@unixroot/etc/yum/yum.conf`), or `pmterm.exe` loses `openpty`.
 

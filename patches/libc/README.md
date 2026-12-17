@@ -9,7 +9,7 @@ does not link against it and would not run on it.
 |---|---|
 | 0001 | `setpgid()`, on top of the process group LIBC already tracked |
 | 0002 | `struct winsize`, `TIOC[GS]WINSZ`, `TIOC[GS]PGRP`, `ONLCR` |
-| 0003 | the pty itself: `openpty`, `forkpty`, `posix_openpt`, `grantpt`, `unlockpt`, `ptsname`, `openpts`; new exports 2036-2041 |
+| 0003 | the pty itself: `openpty`, `forkpty`, `posix_openpt`, `grantpt`, `unlockpt`, `ptsname`, `openpts`; new exports 2036-2042 |
 | 0004 | `open("/dev/tty")` gives the controlling pty; `open("/dev/pty/<id>")` opens a slave |
 | 0005 | `_read_kbd()` and `_scrsize()` read keys and screen size from the controlling pty |
 | 0006 | `ttyname()` names pty descriptors |
