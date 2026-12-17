@@ -24,6 +24,15 @@
 #define PW "Zq7wrongpw"
 
 static pid_t g_child = -1;
+
+/* Diagnostics go to $TMP (or the current directory), never a fixed drive. */
+static FILE *tmplog(const char *name, const char *mode)
+{
+    char p[260]; const char *t = getenv("TMP");
+    snprintf(p, sizeof p, "%s%s%s", t ? t : ".", "/", name);
+    return fopen(p, mode);
+}
+
 static void reap(void) { if (g_child > 0) kill(g_child, SIGKILL); }
 
 /* read from m for up to ms, appending; return bytes added */
@@ -58,14 +67,14 @@ int main(int argc, char **argv)
             const char *ur = getenv("UNIXROOT");
             char p1[256];
             execl("/usr/bin/ssh.exe", "ssh", "-V", (char *)0);
-            { FILE *f = fopen("C:/execfail.log","a");
+            { FILE *f = tmplog("execfail.log","a");
               if (f) { fprintf(f,"execl(/usr/bin/ssh.exe) errno=%d\n", errno); fclose(f);} }
             if (ur) { snprintf(p1,sizeof p1,"%s/usr/bin/ssh.exe", ur);
                       execl(p1, "ssh", "-V", (char *)0);
-                      { FILE *f=fopen("C:/execfail.log","a");
+                      { FILE *f=tmplog("execfail.log","a");
                         if (f){fprintf(f,"execl(%s) errno=%d\n",p1,errno); fclose(f);} } }
             execlp("ssh", "ssh", "-V", (char *)0);
-            { FILE *f=fopen("C:/execfail.log","a");
+            { FILE *f=tmplog("execfail.log","a");
               if (f){fprintf(f,"execlp(ssh) errno=%d\n", errno); fclose(f);} }
             _exit(127);
         }

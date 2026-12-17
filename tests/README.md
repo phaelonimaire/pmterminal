@@ -1,34 +1,62 @@
-# pty / terminal harnesses
+# pty / terminal tests
 
-Off-GUI tests for the pty layer. Each carries a **positive control**, because on
-this project an empty result has repeatedly meant a broken probe rather than a
-working system — see the notes in each file.
+Command-line tests for the pseudo-terminal in the patched LIBC (`patches/libc/`) and for
+the programs that run on it. None of them needs the terminal window.
 
-Build on the build VM with the same environment `m6term/build-gcc.sh` uses:
+**A pty echoes.** Anything written to the master comes back, so "the text came back" proves
+nothing. Every test here passes only on output the program under test had to compute
+(arithmetic on a random number, a transform of a nonce, a count only `wc` produces), and
+several carry a positive control so that "nothing happened" cannot be mistaken for a pass.
+Every read is behind a bounded `select()`, and child processes are ended (with their whole
+process tree) on every exit path.
+
+## Building
+
+On OS/2, with the same environment `build/build.sh` uses (`LIBC_BT` = the patched libc build
+tree's `src/emx`):
 
 ```sh
-BT=C:/home/os2/rpmbuild/BUILD/libc-0.1.14/src/emx
 export EMXOMFLD_TYPE=WLINK EMXOMFLD_LINKER=wl.exe
-export C_INCLUDE_PATH="$BT/include;$BT/src/include"
-export LIBRARY_PATH="$BT/out/opt/omf;$BT/out/opt/omf/tcpipv4"
-gcc -Zomf -g -O0 -o echotest.exe echotest.c      # etc.
+export C_INCLUDE_PATH="$LIBC_BT/include;$LIBC_BT/src/include"
+export LIBRARY_PATH="$LIBC_BT/out/opt/omf;$LIBC_BT/out/opt/omf/tcpipv4"
+LIBS="$LIBC_BT/out/opt/omf/libc_alias.lib $LIBC_BT/out/opt/omf/libc_dll.lib"
+for t in ptycheck bashcmd echotest canontest canonfull ttytest ttychild \
+         sshecho nativexit lesstest posixpt pipetest; do
+    gcc -Zomf -O2 -o $t.exe $t.c $LIBS
+done
 ```
 
-| file | asks |
-|---|---|
-| `echotest.c` | does the line discipline honour `ECHO`? (TCSANOW **and** TCSAFLUSH, which is what ssh uses) |
-| `canontest.c` | canonical-mode EOF (Ctrl-D on an empty line → `read()` returns 0) and the hand-over of a half-typed line when `ICANON` is turned off |
-| `canonfull.c` | the same hand-over when the input queue is full: the pending line must not be cut short |
-| `ttytest.c` + `ttychild.c` | does a program **exec'd** with the pty slave on 0/1/2 reach the same tty via `/dev/tty`, and does clearing ECHO there take effect? |
-| `sshecho.c` | drives the **real** `ssh.exe` through a pty, types a deliberately wrong password, and reports whether it echoes. Tracker #90. |
+Run them on a system whose `libcn0.dll` **is** the patched libc (installed as described in
+`patches/libc/README.md`), from the build directory (`ttytest` executes `./ttychild.exe`).
+Tests that start an interactive `bash` need the patched readline on `BEGINLIBPATH`
+(`set BEGINLIBPATH=C:\ptylib` after a pmterminal install); without it bash loses
+characters of burst input.
 
-All four passed except `sshecho.c`, which is the open defect.
+## What each test asks
 
-Two traps these cost real time to find, both worth knowing before writing another one:
+| test | asks | passes when |
+|---|---|---|
+| `ptycheck` | does the pty work at all, without and with a shell? | line-discipline echo; `cat` on the slave returns the payload; bash computes a product (with and without readline) |
+| `bashcmd` | does an interactive bash on a pty read and run a command? | bash prints `R<a*b>X` for random a, b (`PT_CMD=...` runs any command and only prints) |
+| `echotest` | does the line discipline honour `ECHO`, via `TCSANOW` and `TCSAFLUSH`? | with ECHO off nothing comes back; positive control with ECHO on |
+| `canontest` | canonical-mode EOF and the hand-over of a half-typed line when `ICANON` is turned off | `read()` return values on the slave: 0 for Ctrl-D on an empty line, the pending line delivered once |
+| `canonfull` | the same hand-over when the input queue is full | every byte read back, in order |
+| `ttytest` + `ttychild` | does a program **exec'd** with the slave on 0/1/2 reach the same tty through `/dev/tty`, and does clearing ECHO there take effect? | no echo after the child clears it; positive control first |
+| `sshecho` | drives the real `ssh.exe` through a pty, types a wrong password | ssh reads and rejects it, nothing is echoed, echo is back on afterwards |
+| `nativexit` | after a native (non-LIBC) program such as `cmd.exe /c exit` ends, does bash carry on by itself? | `M42` arrives with no further input, and the next command keeps its first keystroke |
+| `lesstest` | does `less` take keys on a pty, from a file and from a pipe? | `G` reaches line 300, Down scrolls, `q` returns to bash, which computes `L27` |
+| `posixpt` | `posix_openpt` → `grantpt` → `unlockpt` → `open(ptsname())`, and the error cases | data both ways with a transform; EIO for a locked slave, EINVAL/EBADF/ENOENT where POSIX says; `ALL PASS` |
+| `pipetest [N]` | do shell pipelines work on a pty? | every `seq 1 300 \| tr -d x \| wc -l` counts 300 |
+| `pipetest -r [N]` | does a builtin redirect (`echo x > file`) leave stdout intact for the next command? | every external `printf` after it prints its result |
 
-- **`fprintf(NULL, ...)`**: `fopen("/tmp/...")` fails on OS/2 (no `/tmp`), and the
-  child then died *before* its `tcsetattr` — producing a convincing FALSE
-  reproduction of the bug under test. Check the `FILE *` and pick a path that exists.
-- **`execl("/usr/bin/ssh.exe", ...)` fails ENOENT** from a forked child;
-  `execl("$UNIXROOT/usr/bin/ssh.exe", ...)` works. Prefix `$UNIXROOT` when
-  spawning by absolute `/usr` path.
+`lesstest` needs a `less` built with `patches/less-pty-keys.patch`; stock `less` fails its
+Down step. `sshecho` needs OpenSSH installed and an ssh server to connect to.
+
+## Two traps worth knowing before writing another test
+
+- **`fprintf(NULL, ...)`**: `fopen("/tmp/...")` fails on OS/2 when there is no `/tmp`, and a
+  child that then crashes *before* its `tcsetattr` gives a convincing false reproduction of
+  the bug under test. Check every `FILE *`; these tests log to `$TMP`.
+- **`execl("/usr/bin/ssh.exe", ...)` can fail with ENOENT** from a forked child, while
+  `execl("$UNIXROOT/usr/bin/ssh.exe", ...)` works. Prefix `$UNIXROOT` when starting a
+  program by an absolute `/usr` path.

@@ -4,13 +4,23 @@
  * libc from scratch, and the /dev/tty hook requires the pty's shared-memory
  * mapping to be present on one of fd 0/1/2. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <termios.h>
 #include <sys/ioctl.h>
+
+/* Diagnostics go to $TMP (or the current directory), never a fixed drive. */
+static FILE *tmplog(const char *name, const char *mode)
+{
+    char p[260]; const char *t = getenv("TMP");
+    snprintf(p, sizeof p, "%s%s%s", t ? t : ".", "/", name);
+    return fopen(p, mode);
+}
+
 int main(void)
 {
-    FILE *log = fopen("C:/ttychild.log", "w");
+    FILE *log = tmplog("ttychild.log", "w");
     struct termios t;
     int tty, ht = -1;
     if (!log) return 3;                       /* never fprintf(NULL) again */

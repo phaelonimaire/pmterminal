@@ -1,4 +1,4 @@
-/* Canonical-mode EOF (#93) and the ICANON-off line hand-over (#94).
+/* Canonical-mode EOF and the ICANON-off line hand-over.
  *
  * Reads the SLAVE fd directly and judges read() return values and contents,
  * never the master's echo, so it cannot pass on echo. Every read is behind a

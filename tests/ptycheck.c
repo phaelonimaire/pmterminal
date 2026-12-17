@@ -1,13 +1,11 @@
 /* Minimal pty smoke test: does the master->slave direction work at all?
  *
- * Written 2026-09-19 because an interactive bash on a pty stopped responding to
- * commands written to the master, and "bash does not answer" has at least two
- * very different causes -- a broken pty, or bash sitting in job-control limbo.
- * This touches no shell: it exercises the line discipline directly (test 1) and
- * then a plain child reading the slave (test 2).
+ * "bash does not answer" has at least two very different causes -- a broken pty,
+ * or bash sitting in job-control limbo. Test 1 exercises the line discipline
+ * directly, test 2 a plain child reading the slave, tests 3-4 bash.
  *
- * Rule 5: the payload is arithmetic the harness never prints itself, so an echo
- * cannot fake a pass.
+ * A pty echoes, so from test 2 on the payload is arithmetic the harness never
+ * prints itself: an echo cannot fake a pass.
  */
 #define INCL_DOSPROCESS
 #include <os2.h>
@@ -21,6 +19,18 @@
 #include <process.h>
 #include <sys/select.h>
 #include <sys/time.h>
+#include <sys/wait.h>
+
+/* End a child and everything it started, then reap it (bounded). OS/2 has no
+ * SIGKILL that ported programs cannot ignore; DosKillProcess on the tree is the
+ * reliable way. */
+static void killtree(int pid)
+{
+    int st, i;
+    if (pid <= 0) return;
+    DosKillProcess(DKP_PROCESSTREE, (PID)pid);
+    for (i = 0; i < 20 && waitpid(pid, &st, WNOHANG) == 0; i++) DosSleep(50);
+}
 
 static int drain(int fd, char *out, int cap, int ms)
 {
@@ -76,14 +86,13 @@ int main(void)
             printf("TEST2 cat: %d bytes, payload seen %d time(s)  %s\n",
                    n, count, count >= 2 ? "PASS" : "FAIL");
         }
-        { char p[16]; snprintf(p, sizeof p, "%d", pid);
-          spawnl(P_WAIT, "C:/hardkill.exe", "hardkill", "-9", p, (char *)0); }
+        killtree(pid);
     }
     /* TEST 3 -- bash. Two runs: with readline (-i) and without (--noediting).
-     * This clone has no C:/ptylib/readln8.dll (our patched readline), so if bash
-     * answers only with --noediting, the missing DLL is the explanation and the
-     * pty is exonerated -- which is a different conclusion from "we broke bash",
-     * and the two look identical from the outside. */
+     * Without the patched readline (C:/ptylib/readln8.dll, see TEST 4) bash may
+     * answer only with --noediting; then the missing DLL is the explanation and
+     * the pty is exonerated -- a different conclusion from "the pty broke bash",
+     * though the two look identical from the outside. */
     {
         const char *mode[2] = { "-i (readline)", "--noediting -i" };
         int k;
@@ -109,8 +118,7 @@ int main(void)
             p = b; while ((p = strstr(p, "42")) != NULL) { count++; p += 2; }
             printf("TEST3 bash %-16s: %4d bytes, \"42\" seen %d time(s)  %s\n",
                    mode[k], n, count, count >= 1 ? "PASS" : "FAIL");
-            { char pb[16]; snprintf(pb, sizeof pb, "%d", pid);
-              spawnl(P_WAIT, "C:/hardkill.exe", "hardkill", "-9", pb, (char *)0); }
+            killtree(pid);
             close(mm);
         }
     }
@@ -196,8 +204,7 @@ int main(void)
                                      : b[k] == '\n' ? "<LF>" : (char[]){b[k], 0});
                     printf(">  %s\n", strstr(b, "56") ? "PASS" : "FAIL");
                 }
-                { char pb[16]; snprintf(pb, sizeof pb, "%d", pid);
-                  spawnl(P_WAIT, "C:/hardkill.exe", "hardkill", "-9", pb, (char *)0); }
+                killtree(pid);
             } else puts("TEST4 spawn FAILED");
             close(mm);
         }
