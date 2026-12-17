@@ -40,7 +40,9 @@ Feature list: [docs/SPEC.md](docs/SPEC.md).
 - Full-screen VIO programs have no mouse, and programs that draw into the logical video buffer
   (`VioGetBuf`/`VioShowBuf`) do not display.
 - F10 opens pmterminal's menu bar instead of reaching the program (F1 likewise goes to PM).
-- The key typed right after Ctrl+C can be lost.
+- Ctrl+C at the prompt doesn't clear the line, and the key typed right after Ctrl+C can be
+  lost.
+- Underlined text doesn't show as underlined.
 - In `less`, `G` on a file with CRLF line endings shows `...skipping...` and an empty screen.
 - nano's mouse mode (`nano -m`) ignores clicks, although the terminal sends them.
 - Shift+Tab sends nothing.
