@@ -19,18 +19,15 @@ from the mouse fd only, and keeps polling KbdPeek at 10 ms exactly as the stock
 code did. EINTR still breaks out as before. Measured after: Up -> 259 KEY_UP in
 0 ms; PgUp -> 339 KEY_PPAGE in 0-8 ms; a real console is unaffected.
 
-APPLY WITH -p1 from the root of the bitwiseworks tree (headers normalised
-2026-09-18; they previously named an absolute scratchpad path and needed -p2):
+BASE. bitwiseworks ncurses-os2 6.4-os2 (ncurses-github-6.4-os2.zip, inside netlabs
+ncurses-6.4-1.oc00.src.rpm). Apply with -p1 from the root of that tree:
 
     unzip ncurses-github-6.4-os2.zip
-    cd ncurses-os2-6.4-os2 && patch -p1 < ../ncurses-twait-select-pty.patch
+    cd ncurses-os2-6.4-os2 && patch -p1 < ncurses-os2-lib_twait-select-pty.patch
 
-That reproduces the patched tree this directory used to carry (verified: the only
-file differing from the pristine zip is ncurses/tty/lib_twait.c, and applying this
-patch makes it byte-identical). lib_twait.c.instrumented.bak beside this file is
-the TWAIT_DBG-instrumented variant used to measure the bug; it is not part of the
-fix. Build: ../build-ncurses-widec-match.sh (match the stock configure, or the
-export table shifts and stock binaries hit SYS2070).
+Only ncurses/tty/lib_twait.c changes. Build: build/build-ncurses-widec-match.sh
+(it matches the stock configure; a different configure shifts the export table
+and stock binaries then fail with SYS2070).
 
 --- a/ncurses/tty/lib_twait.c
 +++ b/ncurses/tty/lib_twait.c

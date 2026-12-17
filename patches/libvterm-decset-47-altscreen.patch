@@ -8,10 +8,10 @@ index 54618d5..2384717 100644
  
 +  case 47:
 +    /* Basic alternate screen buffer (no cursor save/restore). Older xterm
-+     * terminfo entries -- including the "vs100" xterm shipped on the OS/2 VM,
-+     * whose smcup/rmcup are ESC[?47h / ESC[?47l -- use this rather than the
-+     * 1047/1049 pair, so without it full-screen apps (nano, vi) never switch
-+     * to the alt-screen on this box. Behaves like 1047 for our purposes. */
++     * terminfo entries -- including the "vs100" xterm in OS/2's stock
++     * terminfo, whose smcup/rmcup are ESC[?47h / ESC[?47l -- use this rather
++     * than the 1047/1049 pair, so without it full-screen apps (nano, vi) never
++     * switch to the alt-screen. Behaves like 1047 for our purposes. */
 +    settermprop_bool(state, VTERM_PROP_ALTSCREEN, val);
 +    break;
 +

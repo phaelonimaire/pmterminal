@@ -1,0 +1,94 @@
+From e257665edc6692ac82019c68ecce7851b71ed1f8 Mon Sep 17 00:00:00 2001
+From: phaelonimaire <phaelonimaire@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:13:48 -0500
+Subject: [PATCH 2/9] termios: Add struct winsize and the window-size /
+ foreground-group ioctls
+
+Declare struct winsize in <sys/termios.h> and define TIOCGWINSZ/TIOCSWINSZ
+and TIOCGPGRP/TIOCSPGRP in <sys/ioctl.h> with the historical BSD numbers,
+plus ONLCR, which the emx termios never had. <sys/ioctl.h> includes
+<sys/termios.h> so that the size encoded in the WINSZ requests is that of a
+complete type; that header pulls in only <sys/cdefs.h>, so there is no cycle.
+
+These are needed by the pseudo-terminal support that follows and by ported
+programs that query or set the terminal size.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/emx/include/sys/ioctl.h   | 23 +++++++++++++++++++++++
+ src/emx/include/sys/termios.h | 18 ++++++++++++++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/src/emx/include/sys/ioctl.h b/src/emx/include/sys/ioctl.h
+index 7390d65..a7f1548 100644
+--- a/src/emx/include/sys/ioctl.h
++++ b/src/emx/include/sys/ioctl.h
+@@ -30,6 +30,29 @@ extern "C" {
+ #define FGETHTYPE  32
+ #endif
+ 
++/* Window-size ioctls for pseudo-terminals (openpty). The argument is a
++   struct winsize * (declared in <sys/termios.h>). Encoded with the BSD
++   ioccom macros; group 't' matches historical tty ioctls. */
++/* The TIOC*WINSZ encodings below take sizeof(struct winsize), so the type must be
++   COMPLETE here -- a forward declaration made <sys/ioctl.h> unusable on its own
++   (sizeof of an incomplete type is a hard error). In-tree callers happened to
++   include <termios.h> first and so never noticed. No include cycle: sys/termios.h
++   pulls in only <sys/cdefs.h>. */
++#include <sys/termios.h>
++#if !defined (TIOCGWINSZ)
++#define TIOCGWINSZ  _IOR('t', 104, struct winsize)   /* get window size */
++#define TIOCSWINSZ  _IOW('t', 103, struct winsize)   /* set window size */
++#endif
++
++/* Foreground-process-group ioctls for pseudo-terminals. The argument is a
++   pid_t * naming the terminal's foreground process group, which the line
++   discipline signals as a group on VINTR/VQUIT/VSUSP. tcsetpgrp() and
++   tcgetpgrp() are implemented on top of these. Classic BSD numbers. */
++#if !defined (TIOCGPGRP)
++#define TIOCGPGRP   _IOR('t', 119, int)              /* get fg process group */
++#define TIOCSPGRP   _IOW('t', 118, int)              /* set fg process group */
++#endif
++
+ #if !defined (HT_FILE)
+ #define HT_FILE         0
+ #define HT_UPIPE        1
+diff --git a/src/emx/include/sys/termios.h b/src/emx/include/sys/termios.h
+index c0087e1..d58b5fb 100644
+--- a/src/emx/include/sys/termios.h
++++ b/src/emx/include/sys/termios.h
+@@ -72,6 +72,11 @@
+ #if !defined (OPOST)            /* Symbols common to termio.h and termios.h */
+ #define OPOST       0x0001
+ #endif
++#if !defined (ONLCR)
++#define ONLCR       0x0002      /* map NL to CR-NL on output (pty support; the
++                                 * historic emx termios had no output flags
++                                 * beyond OPOST) */
++#endif
+ 
+ /* c_cflag, emx ignores all of the following bits */
+ 
+@@ -140,6 +145,19 @@ struct termios
+   int c_reserved[4];
+ };
+ 
++/* Window size, as reported/set via TIOCGWINSZ/TIOCSWINSZ (sys/ioctl.h).
++   Added for pseudo-terminal support (openpty). */
++#ifndef _STRUCT_WINSIZE_DECLARED
++#define _STRUCT_WINSIZE_DECLARED
++struct winsize
++{
++  unsigned short ws_row;        /* rows, in characters    */
++  unsigned short ws_col;        /* columns, in characters */
++  unsigned short ws_xpixel;     /* horizontal size, pixels (unused) */
++  unsigned short ws_ypixel;     /* vertical size, pixels (unused)   */
++};
++#endif
++
+ __BEGIN_DECLS
+ speed_t cfgetispeed (const struct termios *);
+ speed_t cfgetospeed (const struct termios *);
+-- 
+2.43.0
+

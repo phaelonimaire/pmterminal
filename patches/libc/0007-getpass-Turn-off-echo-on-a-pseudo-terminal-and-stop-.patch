@@ -1,0 +1,83 @@
+From 7c15edd9eda8812e133da0b6c171161c31e8c431 Mon Sep 17 00:00:00 2001
+From: phaelonimaire <phaelonimaire@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:12:54 -0500
+Subject: [PATCH 7/9] getpass: Turn off echo on a pseudo-terminal, and stop at
+ end of input
+
+getpass() reads through getch(), which never echoes itself: on the OS/2
+console the keyboard subsystem does the echoing, so not asking for it is
+enough. On a pty, echo belongs to the line discipline, which has already
+echoed each key by the time getch() reads it. Every program that asks for a
+password through getpass() -- including the OS/2 port of OpenSSH, whose
+readpassphrase() calls it for every no-echo prompt -- showed the password on
+the screen. When stdin is a pty, clear ECHO and ECHONL for the duration of
+the prompt and restore the previous settings afterwards, as POSIX getpass()
+does.
+
+Also end the read on EOF. getch() returns -1 at end of input, which the
+loop stored as a character and read again, forever: on a pty, Ctrl-D at a
+password prompt (or the terminal going away) left the program spinning.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/emx/src/lib/misc/getpass2.c | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/src/emx/src/lib/misc/getpass2.c b/src/emx/src/lib/misc/getpass2.c
+index ad36264..c6e2876 100644
+--- a/src/emx/src/lib/misc/getpass2.c
++++ b/src/emx/src/lib/misc/getpass2.c
+@@ -7,11 +7,30 @@
+ #include <conio.h>
+ #include <unistd.h>
+ #include <pwd.h>
++#include <termios.h>
++#include <emx/io.h>             /* __libc_FH, enmFH_Pty */
+ 
+ char *_getpass2 (const char *prompt, int kbd)
+ {
+   static char pbuf[_PASSWORD_LEN+1];
+   int c, i;
++  int restore = 0;
++  struct termios tio_old, tio;
++  PLIBCFH pFH;
++
++  /* On a pseudo-terminal, echo belongs to the pty's line discipline, not to
++     the keyboard read below (getch() does not echo, but the pty already has
++     by the time the character is read). Turn ECHO off for the duration, as
++     POSIX getpass() does, or the password appears on the screen. */
++  pFH = __libc_FH (0);
++  if (pFH && pFH->pOps && pFH->pOps->enmType == enmFH_Pty
++      && tcgetattr (0, &tio_old) == 0)
++    {
++      tio = tio_old;
++      tio.c_lflag &= ~(ECHO | ECHONL);
++      if (tcsetattr (0, TCSAFLUSH, &tio) == 0)
++        restore = 1;
++    }
+ 
+   fputs (prompt, stderr);
+   fflush (stderr);
+@@ -19,8 +38,8 @@ char *_getpass2 (const char *prompt, int kbd)
+   for (;;)
+     {
+       c = (kbd ? getch () : fgetc (stdin));
+-      if (c == '\r' || c == '\n')
+-        break;
++      if (c == EOF || c == '\r' || c == '\n')
++        break;         /* EOF: end of input (or error) ends the password */
+       if (c == '\b' || c == 127)
+         {
+           if (i > 0) --i;
+@@ -31,6 +50,8 @@ char *_getpass2 (const char *prompt, int kbd)
+         pbuf[i++] = (char)c;
+     }
+   pbuf[i] = 0;
++  if (restore)
++    tcsetattr (0, TCSAFLUSH, &tio_old);
+   fputs ("\r\n", stderr);
+   fflush (stderr);
+   return pbuf;
+-- 
+2.43.0
+

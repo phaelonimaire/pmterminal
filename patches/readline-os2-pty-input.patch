@@ -18,19 +18,15 @@ _read_kbd()==-1 retries the read instead of reporting EOF (a SIGWINCH on window
 resize was ending bash's input); and a true EOF still terminates readline instead
 of spinning on 0xFF. `waiting_char` deleted (grep-confirmed dead, not ABI-exported).
 
-PROVENANCE AND HOW TO REBUILD THE TREE. Generated 2026-09-18 by diffing the working
-tree in this directory against the pristine source inside
-readline-8.0-3.oc00.src.rpm (netlabs), which contains readline-github-8.0-os2-3.zip.
-Verified to apply with `patch -p1 --dry-run` against that pristine tree. The 8 MB
-patched tree beside this file is therefore REPRODUCIBLE: extract the SRPM, unzip,
-apply this patch. Only input.c differs; `configure` and autom4te.cache in the tree
-are autoconf outputs, not our work.
+BASE. The pristine source inside netlabs readline-8.0-3.oc00.src.rpm, which
+contains readline-github-8.0-os2-3.zip (bitwiseworks readline-os2, 8.0-os2-3).
+Apply from the top of that tree with `patch -p1`. Only input.c changes.
 
-STILL OPEN before this goes upstream (tracker): Insert/Delete still emit \033[R and
-\033[S rather than the xterm sequences, and the non-tty rl_getc branch is
-inspection-verified only -- no in-tree consumer exercises it.
+NOT DONE. Insert and Delete still emit \033[R and \033[S rather than the xterm
+sequences, and the non-tty rl_getc branch has been checked by reading only -- no
+program exercised it.
 
-Build: build-readline.sh in this directory.
+Build: build/build-readline.sh.
 
 --- a/input.c	2020-06-22 13:18:19.000000000 -0400
 +++ b/input.c	2026-08-11 00:00:40.112898330 -0400
@@ -49,7 +45,7 @@ Build: build-readline.sh in this directory.
 + * _rl_input_available) only ever consulted `waiting_char`. So a half-drained
 + * arrow sequence (esq) or a byte polled by one site and read through another
 + * (a replaced rl_getc_function) was invisible to "is input available?",
-+ * producing dropped/stuck input (STATUS.md: burst loss, Ctrl-R-then-arrow,
++ * producing dropped/stuck input (observed: burst loss, Ctrl-R-then-arrow,
 + * _rl_input_available()==1 forever with a custom getc). One FIFO that all
 + * three functions push to and pop from removes the class of bug: whatever was
 + * destructively polled is always visible to the next availability check and
@@ -127,7 +123,7 @@ Build: build-readline.sh in this directory.
 +      case 'K': seq = "\033[D"; break;  /* Left  */
 +      case 'G': seq = "\033[H"; break;  /* Home  */
 +      case 'O': seq = "\033[F"; break;  /* End   */
-+      case 'R': seq = "\033[R"; break;  /* Insert (unchanged; see STATUS.md) */
++      case 'R': seq = "\033[R"; break;  /* Insert (as in the original port) */
 +      case 'S': seq = "\033[S"; break;  /* Delete (unchanged) */
 +      case -1:  seq = "\033";  break;   /* scan code not ready -> bare ESC */
 +      default:  return;                 /* unknown scan code -> nothing */

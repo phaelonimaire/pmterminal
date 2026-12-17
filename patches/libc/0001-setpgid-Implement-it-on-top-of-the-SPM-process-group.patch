@@ -1,0 +1,157 @@
+From 01c1d015287dad2584e8b8bf553c210f88900fb0 Mon Sep 17 00:00:00 2001
+From: phaelonimaire <phaelonimaire@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:13:48 -0500
+Subject: [PATCH 1/9] setpgid: Implement it on top of the SPM process group
+
+The shared process manager already keeps a per-process pgrp: children
+inherit it on spawn, and __libc_spmEnumProcessesByPGrp() and
+__libc_spmSigQueuePGrp() use it to signal a whole group. Only a setter was
+missing, so setpgid() returned ENOSYS and a shell's job control could not
+initialise ("initialize_job_control: setpgid: Function not implemented").
+
+Add __libc_spmSetPGrp() and route setpgid() through it. It also updates the
+termination-notify record, because waitpid() with a negative pid matches
+against that copy; without it a shell that puts a child into a new group and
+waits on the group never sees the child exit. Both the alive and the embryo
+lists are searched, since the usual setpgid(pid, pid) call from the parent
+races the child's own startup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/emx/include/InnoTekLIBC/sharedpm.h |  4 ++
+ src/emx/src/lib/misc/setpgid.c         | 13 ++++-
+ src/emx/src/lib/sys/sharedpm.c         | 77 ++++++++++++++++++++++++++
+ 3 files changed, 93 insertions(+), 1 deletion(-)
+
+diff --git a/src/emx/include/InnoTekLIBC/sharedpm.h b/src/emx/include/InnoTekLIBC/sharedpm.h
+index e206199..2106c0f 100644
+--- a/src/emx/include/InnoTekLIBC/sharedpm.h
++++ b/src/emx/include/InnoTekLIBC/sharedpm.h
+@@ -901,6 +901,10 @@ unsigned __libc_spmGetId(__LIBC_SPMID enmId);
+  */
+ int __libc_spmSetUid(uid_t uid);
+ 
++/** Sets a process's process group (the setpgid() backend); pid/pgrp 0 mean
++ *  "the caller" / "make it a group leader". Returns 0 or a negated errno. */
++int __libc_spmSetPGrp(pid_t pid, pid_t pgrp);
++
+ /**
+  * Sets the real, effective and saved user ids of the current process.
+  * Unprivilegde users can only set them to the real user id, the
+diff --git a/src/emx/src/lib/misc/setpgid.c b/src/emx/src/lib/misc/setpgid.c
+index f2b9c28..26ad7a2 100644
+--- a/src/emx/src/lib/misc/setpgid.c
++++ b/src/emx/src/lib/misc/setpgid.c
+@@ -4,9 +4,20 @@
+ #include <unistd.h>
+ #include <errno.h>
+ #include <sys/types.h>
++#include <InnoTekLIBC/sharedpm.h>
++
++/* The SPM has carried a per-process pgrp all along -- inherited by children on
++   spawn, and already used by __libc_spmEnumProcessesByPGrp() and
++   __libc_spmSigQueuePGrp() to deliver signals to a whole group. Only the setter
++   was missing, so this returned ENOSYS and job control could never initialise
++   (a shell reports "initialize_job_control: setpgid: Function not implemented").
++   Wired to __libc_spmSetPGrp(). */
+ 
+ int _STD(setpgid) (pid_t pid, pid_t pgid)
+ {
+-  errno = ENOSYS;
++  int rc = __libc_spmSetPGrp (pid, pgid);
++  if (!rc)
++    return 0;
++  errno = -rc;
+   return -1;
+ }
+diff --git a/src/emx/src/lib/sys/sharedpm.c b/src/emx/src/lib/sys/sharedpm.c
+index 2fbf36d..4425ba5 100644
+--- a/src/emx/src/lib/sys/sharedpm.c
++++ b/src/emx/src/lib/sys/sharedpm.c
+@@ -1168,6 +1168,83 @@ unsigned __libc_spmGetId(__LIBC_SPMID enmId)
+     LIBCLOG_RETURN_INT(id);
+ }
+ 
++/**
++ * Sets the process group of a process (the setpgid() backend).
++ *
++ * The SPM already carries a per-process @c pgrp which is inherited by children
++ * (see the spawn path) and is used by __libc_spmEnumProcessesByPGrp() and
++ * __libc_spmSigQueuePGrp() to deliver group signals -- everything needed for
++ * POSIX process groups existed here, but nothing ever set the field, so
++ * setpgid() was left returning ENOSYS. This is that missing setter.
++ *
++ * @returns 0 on success.
++ * @returns Negative error code (errno) on failure.
++ * @param   pid         Process to change. 0 means the calling process.
++ * @param   pgrp        New process group id. 0 means "use the process's own
++ *                      pid", i.e. make it a process group leader.
++ */
++int __libc_spmSetPGrp(pid_t pid, pid_t pgrp)
++{
++    LIBCLOG_ENTER("pid=%d pgrp=%d\n", pid, pgrp);
++    __LIBC_SPMXCPTREGREC    RegRec;
++
++    if (pid < 0 || pgrp < 0)
++        LIBCLOG_ERROR_RETURN_INT(-EINVAL);
++
++    /*
++     * Obtain semaphore.
++     */
++    int rc = spmRequestMutex(&RegRec);
++    if (rc)
++        LIBCLOG_RETURN_INT(rc);
++
++    /*
++     * NOTE: the termination-notify record must be kept in sync. waitpid()'s
++     * process-group form (pid < -1 -> P_PGID) matches against the NOTIFY
++     * record's pgrp (b_processWait.c: pWait->pgrp = Notify.pgrp), and that copy
++     * is captured at spawn time. A shell puts each child in a fresh group and
++     * then waits on that group -- if only the live record were updated here, the
++     * wait would never match and the shell would hang on every external command.
++     */
++    if (pid == 0 || pid == gpSPMSelf->pid)
++    {
++        gpSPMSelf->pgrp = pgrp ? pgrp : gpSPMSelf->pid;
++        if (gpSPMSelf->pTerm)
++            gpSPMSelf->pTerm->pgrp = gpSPMSelf->pgrp;
++    }
++    else
++    {
++        /*
++         * Another process: a shell calls setpgid() on its freshly spawned
++         * children, so this path is exercised as much as the self path.
++         * A just-spawned child sits on the EMBRYO list until its own
++         * startup moves it to ALIVE — the standard setpgid(pid,pid) parent
++         * race lands exactly in that window, so scan BOTH lists or the call
++         * fails ESRCH intermittently.
++         */
++        static const int aStates[2] = { __LIBC_PROCSTATE_ALIVE, __LIBC_PROCSTATE_EMBRYO };
++        __LIBC_PSPMPROCESS pProcess;
++        int iState;
++        rc = -ESRCH;
++        for (iState = 0; iState < 2 && rc; iState++)
++            for (pProcess = gpSPMHdr->apHeads[aStates[iState]]; pProcess; pProcess = pProcess->pNext)
++                if (pProcess->pid == pid)
++                {
++                    pProcess->pgrp = pgrp ? pgrp : pProcess->pid;
++                    if (pProcess->pTerm)
++                        pProcess->pTerm->pgrp = pProcess->pgrp;
++                    rc = 0;
++                    break;
++                }
++    }
++
++    /*
++     * Done.
++     */
++    spmReleaseMutex(&RegRec);
++    LIBCLOG_RETURN_INT(rc);
++}
++
+ /**
+  * Sets the effective user id of the current process.
+  * If the caller is superuser real and saved user id are also set.
+-- 
+2.43.0
+

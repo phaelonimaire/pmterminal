@@ -1,0 +1,122 @@
+From b6168b38323aef3a7f87b66e73f3825d0a43e6aa Mon Sep 17 00:00:00 2001
+From: phaelonimaire <phaelonimaire@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:01:19 -0500
+Subject: [PATCH 8/9] spawn: Unblock the stdin proxy of a non-LIBC child when
+ stdin is a pty
+
+When a non-LIBC child exits, __spawnve unblocks the fdMapper thread that
+reads the caller's stdin: sockets via shutdown(), everything else via a
+close() that the code itself flags as unverified. A pty read is not woken
+by close(), so the exec stub waited for the next keystroke before it could
+exit: the shell got no SIGCHLD and printed no prompt after e.g. CMD.EXE /C
+or IFCONFIG, and the keystroke that finally woke it was fed to the dead
+child's pipe and lost.
+
+Add __libc_ptyCancelRead(), which makes read() on one pty descriptor return
+0 without consuming input, and use it for the pty case.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/emx/include/emx/io.h        |  3 +++
+ src/emx/src/lib/sys/__spawnve.c |  8 ++++++++
+ src/emx/src/lib/sys/pty.c       | 30 ++++++++++++++++++++++++++++++
+ 3 files changed, 41 insertions(+)
+
+diff --git a/src/emx/include/emx/io.h b/src/emx/include/emx/io.h
+index 351b312..addb3e7 100644
+--- a/src/emx/include/emx/io.h
++++ b/src/emx/include/emx/io.h
+@@ -567,6 +567,9 @@ int     __libc_ptyOpenSlave(const char *pszName, unsigned fFlags, int *pfh);
+    *pfh set; -1 if there is no controlling pty (caller falls back to /dev/con).
+    Hooked from _vsopen.c so bash/readline's /dev/tty reaches our pty. */
+ int     __libc_ptyOpenControllingTty(unsigned fFlags, int *pfh);
++/* Make read() on pty fd fh return 0 (EOF) without consuming input; per fd.
++   Used by __spawnve to release the stdin proxy thread of an exited child. */
++int     __libc_ptyCancelRead(int fh);
+ 
+ 
+ int _endbuf1 (struct __sFILE *);
+diff --git a/src/emx/src/lib/sys/__spawnve.c b/src/emx/src/lib/sys/__spawnve.c
+index 02517f1..34e0a1b 100644
+--- a/src/emx/src/lib/sys/__spawnve.c
++++ b/src/emx/src/lib/sys/__spawnve.c
+@@ -1257,6 +1257,14 @@ int __spawnve(struct _new_proc *np)
+                                                              */
+                                                             TCPNAME(imp_shutdown)(((PLIBCSOCKETFH)pFH)->iSocket, SHUT_RD);
+                                                             break;
++                                                        case enmFH_Pty:
++                                                            /*
++                                                             * close() does not unblock a pty read; cancel it, so
++                                                             * read() returns 0 and the thread ends without taking
++                                                             * the shell's next keystroke.
++                                                             */
++                                                            __libc_ptyCancelRead(fh);
++                                                            break;
+                                                         default:
+                                                             /*
+                                                              * Fall back to close() for other backends but this needs
+diff --git a/src/emx/src/lib/sys/pty.c b/src/emx/src/lib/sys/pty.c
+index 0a90c2d..363b2bb 100644
+--- a/src/emx/src/lib/sys/pty.c
++++ b/src/emx/src/lib/sys/pty.c
+@@ -155,6 +155,8 @@ typedef struct __libc_PtyFH
+                                              * a forked child must rebuild the object
+                                              * names WITHOUT dereferencing pShared,
+                                              * which is not mapped in it yet.      */
++    volatile int        fCancelRead;        /* set by __libc_ptyCancelRead: a read
++                                             * on THIS fd returns 0 (EOF) at once */
+ } __libc_PtyFH, *PLIBCPTYFH;
+ 
+ 
+@@ -539,6 +541,12 @@ static int ptyRead(__LIBC_PFH pFH, int fh, void *pvBuf, size_t cbRead, size_t *p
+          * forever on data that was already queued. */
+         pty_wait_reset(hev);
+ 
++        if (pPty->fCancelRead)     /* __libc_ptyCancelRead: EOF, input untouched */
++        {
++            *pcbRead = 0;
++            LIBCLOG_RETURN_INT(0);
++        }
++
+         pty_lock(pPty);
+         if (pPty->fMaster)
+         {
+@@ -1284,6 +1292,7 @@ static int ptyAllocEnd(int fhWanted, unsigned fFlags, __libc_PtyShared *pShared,
+     pPty->hevOut  = hevOut;
+     pPty->fMaster = fMaster;
+     pPty->id      = pShared->id;    /* cache for ptyForkChild (see the struct) */
++    pPty->fCancelRead = 0;          /* the handle comes from _hmalloc: not zeroed */
+ 
+     /* This end now has one more open fd. master_open/slave_open are reference
+      * COUNTS across all processes (not booleans): a reader sees EOF only when
+@@ -1613,6 +1622,27 @@ int __libc_ptyPackInfo(PLIBCFH pFH, unsigned *pId, int *pfMaster)
+ }
+ 
+ 
++/** Make read() on pty fd @a fh -- blocked now or issued later -- return 0
++ * (EOF) without consuming any input. Per descriptor: other fds on the same
++ * tty, in this or any other process, read on normally.
++ *
++ * For the spawn stdin proxy: when a non-LIBC child exits, __spawnve must
++ * unblock its fdMapper thread, which sits in read() on the caller's stdin. On
++ * a pty that read otherwise waits for the next keystroke -- so the exec stub
++ * cannot exit, the shell gets no SIGCHLD and prints no prompt until a key is
++ * pressed, and that key is then fed to the dead child's pipe and lost.
++ * @returns 0, or -1 if @a fh is not a pty. */
++int __libc_ptyCancelRead(int fh)
++{
++    PLIBCPTYFH p = (PLIBCPTYFH)__libc_FH(fh);
++    if (!p || !p->core.pOps || p->core.pOps->enmType != enmFH_Pty)
++        return -1;
++    p->fCancelRead = 1;
++    pty_post(p->fMaster ? p->hevOut : p->hevIn);    /* wake it now, not next slice */
++    return 0;
++}
++
++
+ /** Unpack side: re-attach the shared tty object named by @a id in this (spawned)
+  * process, binding the end at fd @a iFH with the inherited @a fFlags. */
+ int __libc_ptyInherit(int iFH, unsigned id, int fMaster, unsigned fFlags)
+-- 
+2.43.0
+

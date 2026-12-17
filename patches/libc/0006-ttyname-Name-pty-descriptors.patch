@@ -1,0 +1,53 @@
+From fa6db4b9aaf47a89d6cc696d554fd1f6c0ecfc2b Mon Sep 17 00:00:00 2001
+From: phaelonimaire <phaelonimaire@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:13:48 -0500
+Subject: [PATCH 6/9] ttyname: Name pty descriptors
+
+__ttyname() was a stub that printed "ttyname() not implemented" and returned
+success with an uninitialised buffer. Return the name openpty() handed out
+("/dev/pty/<id>") for a pty master or slave, and fail with ENOTTY for
+anything else; an OS/2 console has no Unix tty name.
+
+The name comes from the id cached in the file handle, so it also works in a
+freshly forked child whose shared mapping is not attached yet. OpenSSH's
+pty_allocate() calls ttyname() right after openpty() and treats NULL as
+fatal.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/emx/src/lib/sys/__ttyname.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/emx/src/lib/sys/__ttyname.c b/src/emx/src/lib/sys/__ttyname.c
+index 62a7e0b..7c4fe45 100644
+--- a/src/emx/src/lib/sys/__ttyname.c
++++ b/src/emx/src/lib/sys/__ttyname.c
+@@ -1,10 +1,22 @@
+ #include "libc-alias.h"
+ #include <stdlib.h>
++#include <errno.h>
+ #include <emx/syscalls.h>
+ 
++/* Implemented in sys/pty.c: names a pty (master or slave) fd "/dev/pty/<id>". */
++extern int __libc_ptyTTYName (int handle, char *buf, size_t buf_size);
++
++/* Return 0 (name in buf) on success, non-zero on failure -- io/ttyname.c returns
++ * the buffer iff this returns 0, else NULL. A pty slave/master fd now has a
++ * name (the one openpty() handed out). A physical OS/2 console fd has no Unix tty
++ * name, so leave it unnamed (NULL) rather than return the old uninitialised
++ * "ttyname() not implemented" garbage. */
+ int __ttyname (int handle, char *buf, size_t buf_size)
+ {
+-  (void)handle; (void)buf; (void)buf_size;
+-  perror ("ttyname() not implemented");
+-  return 0;
++  if (buf_size)
++    buf[0] = '\0';
++  if (__libc_ptyTTYName (handle, buf, buf_size) == 0)
++    return 0;
++  errno = ENOTTY;
++  return -1;
+ }
+-- 
+2.43.0
+

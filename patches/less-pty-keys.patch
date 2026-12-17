@@ -1,0 +1,46 @@
+less: use the terminal's key strings when the controlling tty is a pty (OS/2 kLIBC)
+
+Against: bitwiseworks less-os2, tag 668-os2 (the source of netlabs
+less-668-1.oc00, https://github.com/bitwiseworks/less-os2).
+
+The kLIBC build forces windowid = NULL in screen.c, which makes less expect
+special keys the way the OS/2 console's getch() delivers them: 0xE0 followed
+by a scan code. Inside a terminal emulator (pmterminal, an ssh session) the
+same keys arrive as the terminal's escape sequences, so arrows, PgUp/PgDn,
+Home/End and the mouse wheel did nothing. When stdin, stdout or stderr is a
+kLIBC pseudo-terminal ("/dev/pty/..."), set windowid so less uses the
+terminfo key strings, as it already does for the XFree86 terminals.
+
+Apply from the top of the less-os2 tree: patch -p1 < less-pty-keys.patch
+Needs a LIBC Next that carries the pty patches in patches/libc (stock kLIBC
+has no pseudo-terminals, and ttyname() never returns "/dev/pty/...").
+
+--- a/screen.c
++++ b/screen.c
+@@ -878,7 +878,26 @@
+ #endif
+ #endif
+ #ifdef __KLIBC__
++	/*
++	 * On the OS/2 console getch() delivers special keys as 0xE0 + scan
++	 * code. On a pseudo-terminal (a terminal emulator such as pmterminal,
++	 * or an ssh session) the same keys arrive as the terminal's escape
++	 * sequences, so use the terminfo key strings there, as for the
++	 * XFree86 terminals. kLIBC names a pty "/dev/pty/...".
++	 */
+ 	windowid = NULL;
++	{
++		int fd;
++		for (fd = 0; fd <= 2; fd++)
++		{
++			char *name = isatty(fd) ? ttyname(fd) : NULL;
++			if (name != NULL && strncmp(name, "/dev/pty/", 9) == 0)
++			{
++				windowid = "pty";
++				break;
++			}
++		}
++	}
+ #endif
+ 	}
+ 

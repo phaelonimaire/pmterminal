@@ -1,0 +1,162 @@
+From 5fe30d635093a7df50abbc182d47399c2511ad44 Mon Sep 17 00:00:00 2001
+From: phaelonimaire <phaelonimaire@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:13:48 -0500
+Subject: [PATCH 5/9] _read_kbd, _scrsize: Take keys and screen size from the
+ controlling pty
+
+_read_kbd() reads the OS/2 keyboard subsystem directly. Interactive
+programs such as bash get their keystrokes this way rather than by reading
+the tty descriptor, so on a pty they received nothing, and since a process
+hosted on a pty has no VIO session KbdCharIn returned at once and the caller
+spun. When the process has a pty slave on stdin, stdout or stderr (the
+first one, the same rule as opening /dev/tty), read the character from it
+instead (polled with select() for the no-wait case). Not stdin alone: a
+pager reads its data from stdin and its keys from the terminal, as in
+"seq 1 300 | less", where less reads keys with getch(). Echo is left to the
+pty's line discipline. On a failed read, errno is cleared for end of file,
+so a caller can tell a signal-interrupted read (EINTR, for instance SIGWINCH
+on a window resize) from real end of input; before this a resize made bash
+exit.
+
+_scrsize() asked VioGetMode, which for a session-less process leaves the
+structure untouched, so it returned whatever the structure held. When stdout
+or stdin is a pty, use its window size (TIOCGWINSZ).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/emx/src/lib/sys/__read_kbd.c | 62 ++++++++++++++++++++++++++++++++
+ src/emx/src/lib/sys/scrsize.c    | 31 ++++++++++++++++
+ 2 files changed, 93 insertions(+)
+
+diff --git a/src/emx/src/lib/sys/__read_kbd.c b/src/emx/src/lib/sys/__read_kbd.c
+index 857224e..9cf9ef9 100644
+--- a/src/emx/src/lib/sys/__read_kbd.c
++++ b/src/emx/src/lib/sys/__read_kbd.c
+@@ -6,6 +6,10 @@
+ #define INCL_FSMACROS
+ #include <os2emx.h>
+ #include <emx/syscalls.h>
++#include <sys/select.h>         /* fd_set (pty poll path) */
++#include <sys/time.h>           /* struct timeval */
++#include <errno.h>              /* errno (EINTR vs EOF disambiguation) */
++#include <emx/io.h>             /* __libc_FH, enmFH_Pty */
+ #include "syscalls.h"
+ 
+ static KBDINFO info;
+@@ -27,6 +31,64 @@ int __read_kbd (int echo, int wait, int sig)
+       more = -1;
+       return ret;
+     }
++  /* PTY PATH.  Console input here normally goes to the OS/2 keyboard subsystem
++   * (KbdCharIn, below), which knows nothing about a pseudo-terminal.  Interactive
++   * LIBC clients -- the OS/2 readline port among them -- get their keystrokes
++   * through _read_kbd() rather than read()ing the tty fd, so on a pty they would
++   * receive NOTHING; and because such a process has no VIO session, KbdCharIn
++   * returns immediately instead of waiting, so the caller busy-loops at 100% CPU.  On a pty (see below),
++   * take the character from the pty instead.  This makes the whole class of
++   * console clients work on a pty, not just one program.
++   *
++   * The keyboard is the controlling terminal, not necessarily stdin: a pager
++   * reads its data from stdin and its keys from the terminal (`seq 1 300 | less`,
++   * where less reads keys with getch()).  So use the first pty slave on fd 0, 1
++   * or 2 -- the same rule as open("/dev/tty") (__libc_ptyOpenControllingTty).
++   *
++   * Echo is deliberately NOT done here: the pty's line discipline owns echo (it
++   * echoes on the master write when termios ECHO is set), so echoing again would
++   * double every character. */
++  {
++    int fdKbd;
++    for (fdKbd = 0; fdKbd <= 2; fdKbd++)
++      {
++        unsigned id;
++        int fMaster;
++        if (__libc_ptyPackInfo (__libc_FH (fdKbd), &id, &fMaster) == 0
++            && !fMaster)
++          break;
++      }
++    if (fdKbd <= 2)
++      {
++        unsigned char ch;
++        if (!wait)
++          {
++            struct fd_set rfds;
++            struct timeval tv;
++            FD_ZERO (&rfds);
++            FD_SET (fdKbd, &rfds);
++            tv.tv_sec = 0;
++            tv.tv_usec = 0;
++            if (__select (fdKbd + 1, &rfds, NULL, NULL, &tv) <= 0)
++              return -1;                /* no key available right now */
++          }
++        {
++          int n = __read (fdKbd, &ch, 1);
++          if (n == 1)
++            return (int)ch;
++          /* _read_kbd collapses EOF and error into -1. Disambiguate via errno
++           * so a caller (readline's rl_getc) can tell a SIGNAL-interrupted read
++           * (errno==EINTR, e.g. SIGWINCH on a window resize -- must NOT be
++           * treated as end-of-input) from a genuine EOF/close. __read leaves
++           * errno set on n<0 (EINTR/EIO/...); force a clean errno on n==0 so a
++           * stale EINTR from an earlier call can't masquerade as a signal. */
++          if (n == 0)
++            errno = 0;
++          return -1;
++        }
++      }
++  }
++
+   FS_SAVE_LOAD();
+   info_mask = 0;                /* Keep the compiler happy */
+   info.cb = sizeof (info);
+diff --git a/src/emx/src/lib/sys/scrsize.c b/src/emx/src/lib/sys/scrsize.c
+index 21237b2..2e27d16 100644
+--- a/src/emx/src/lib/sys/scrsize.c
++++ b/src/emx/src/lib/sys/scrsize.c
+@@ -5,6 +5,11 @@
+ #define INCL_FSMACROS
+ #include <os2emx.h>
+ #include <stdlib.h>
++#include <string.h>             /* memset */
++#include <stdint.h>             /* uintptr_t */
++#include <termios.h>            /* struct winsize (pty path) */
++#include <sys/ioctl.h>          /* TIOCGWINSZ */
++#include <emx/io.h>             /* __libc_FH, enmFH_Pty */
+ #include <os2thunk.h>
+ #include <emx/syscalls.h>
+ 
+@@ -16,6 +21,32 @@ void _scrsize (int *dst)
+   /* At most one of vmi1, vmi2 crosses a 64Kbyte boundary.  Use one
+      which doesn't. */
+ 
++  /* PTY PATH.  A pty-hosted client's terminal geometry comes from the pty's
++   * winsize -- which the terminal updates on every resize -- not from the VIO
++   * session.  Such a process usually has NO session at all, in which case
++   * VioGetMode below leaves the struct untouched and we would hand back
++   * whatever the struct held.  Prefer TIOCGWINSZ when stdout or stdin is a
++   * pty; this is what lets a resizable terminal report its real size. */
++  {
++    int fd;
++    for (fd = 1; fd >= 0; fd--)         /* stdout first, then stdin */
++      {
++        PLIBCFH pFH = __libc_FH (fd);
++        if (pFH && pFH->pOps && pFH->pOps->enmType == enmFH_Pty)
++          {
++            struct winsize ws;
++            memset (&ws, 0, sizeof ws);
++            if (__ioctl2 (fd, TIOCGWINSZ, (int)(uintptr_t)&ws) >= 0
++                && ws.ws_col > 0 && ws.ws_row > 0)
++              {
++                dst[0] = ws.ws_col;
++                dst[1] = ws.ws_row;
++                return;
++              }
++          }
++      }
++  }
++
+   pvmi = _THUNK_PTR_STRUCT_OK (&vmi1) ? &vmi1 : &vmi2;
+   pvmi->cb = sizeof (*pvmi);
+   FS_SAVE_LOAD();
+-- 
+2.43.0
+
