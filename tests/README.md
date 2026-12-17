@@ -21,7 +21,8 @@ export C_INCLUDE_PATH="$LIBC_BT/include;$LIBC_BT/src/include"
 export LIBRARY_PATH="$LIBC_BT/out/opt/omf;$LIBC_BT/out/opt/omf/tcpipv4"
 LIBS="$LIBC_BT/out/opt/omf/libc_alias.lib $LIBC_BT/out/opt/omf/libc_dll.lib"
 for t in ptycheck bashcmd echotest canontest canonfull ttytest ttychild \
-         sshecho nativexit lesstest posixpt pipetest; do
+         sshecho nativexit lesstest posixpt pipetest canonlong canonline onlcr \
+         tcsaflush vdisable getpassredir seltimeout vminvtime ownerdied fkpty ptyleak; do
     gcc -Zomf -O2 -o $t.exe $t.c $LIBS
 done
 ```
@@ -48,6 +49,18 @@ characters of burst input.
 | `posixpt` | `posix_openpt` → `grantpt` → `unlockpt` → `open(ptsname())`, and the error cases | data both ways with a transform; EIO for a locked slave, EINVAL/EBADF/ENOENT where POSIX says; `ALL PASS` |
 | `pipetest [N]` | do shell pipelines work on a pty? | every `seq 1 300 \| tr -d x \| wc -l` counts 300 |
 | `pipetest -r [N]` | does a builtin redirect (`echo x > file`) leave stdout intact for the next command? | every external `printf` after it prints its result |
+| `nopty.sh [N]` | the `pipetest` pipeline with no pty at all (`bash -c`, stdin `/dev/null`) | every pipeline counts 300 |
+| `canonlong` | can a canonical line that fills the line buffer still be ended with Enter? | one read returns the kept `x`s and the newline |
+| `canonline` | does a canonical `read()` return at most one line, including a line ended by Ctrl-D? | `"one\n"` then `"two\n"`; `"abc"` then `"def\n"`; 0 for Ctrl-D on an empty line |
+| `onlcr` | do `ONLCR`/`OLCUC` as `<termio.h>` defines them do what they say on the pty? | `OPOST\|ONLCR` gives CR NL, `OPOST\|OLCUC` does not |
+| `tcsaflush` | does `tcsetattr(TCSAFLUSH)` discard type-ahead? | only the input typed after it is read; control: `TCSANOW` keeps it |
+| `vdisable` | is a control character set to `_POSIX_VDISABLE` off? | a typed 0xFF raises no SIGINT and is read as data; control: ^C does signal |
+| `getpassredir` | with stdin redirected and stdout on the pty, is a `getpass()` password echoed? | `getpass` returns it (the child reports a transform), it is not echoed, echo is back on after |
+| `seltimeout` | does `select()` on a pty keep its timeout? | 200/500/1000 ms, measured with `QSV_MS_COUNT`, never early and at most 100 ms late |
+| `vminvtime` | do raw reads follow `VMIN`/`VTIME`? | five cases (poll, timed read, minimum count, inter-byte timer) return what and when termios says |
+| `ownerdied` | after a process dies holding the pty's mutex, is the pty locked again? | a new mutex exists and makes another writer wait; the data arrives intact |
+| `fkpty` | does `forkpty()` give the child a terminal on 0/1/2, as its foreground group? | the child reports tty, leader and foreground, and prints `n*3+1` for a typed `n` |
+| `ptyleak` | are a pty's named objects gone after every close, and does `openpty()` survive a name still in use? | nothing left behind on three close paths; 4500 opens with one pty held all succeed |
 
 `lesstest` needs a `less` built with `patches/less-pty-keys.patch`; stock `less` fails its
 Down step. `sshecho` needs OpenSSH installed and an ssh server to connect to.
