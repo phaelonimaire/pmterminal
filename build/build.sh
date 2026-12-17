@@ -34,7 +34,9 @@ for f in encoding keyboard mouse parser pen screen state unicode vterm; do
 done
 [ $rc -eq 0 ] || { echo "libvterm compile FAILED"; exit 1; }
 rm -f "$OUT/libvterm.a"
-ar rcs "$OUT/libvterm.a" "$OUT"/vt_*.o || exit 1
+# -Zomf objects are OMF: archive them with emxomfar. A plain "ar" archive makes
+# emxomfld treat the library as a.out ("is not an a.out file") and the link fails.
+emxomfar rcs "$OUT/libvterm.a" "$OUT"/vt_*.o || exit 1
 
 echo "== pmterm =="
 # Remove the old exe first: a failed build must not leave a stale one looking new.

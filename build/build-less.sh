@@ -5,11 +5,16 @@
 #   SRC=<bitwiseworks less-os2 668-os2 tree, patch applied, configure generated>
 #   [BLD=<local work dir>]  sh build/build-less.sh
 #
-# The less-os2 tree from GitHub has no generated configure script; run the
-# project's autogen/autoreconf step (as the netlabs spec does) before this.
+# The less-os2 tree from GitHub has no generated configure script; run
+# `autoreconf -fiv` in it (as the netlabs spec does) before this -- on any host
+# with autoconf, since the configure script is portable.
 SRC=${SRC:?set SRC to the patched less-os2 668-os2 source tree}
 BLD=${BLD:-C:/var/tmp/lessbuild}
 rm -rf "$BLD"; mkdir -p "$BLD"; cp -r "$SRC"/. "$BLD"/ || exit 1; cd "$BLD" || exit 1
+# cp -r gives every file the copy time, so configure.ac can come out newer than
+# configure and make then tries to re-run autoheader/autoconf. Make the generated
+# files the newest.
+touch defines.h.in configure
 SH=/@unixroot/usr/bin/sh.exe
 export EMXOMFLD_TYPE=WLINK EMXOMFLD_LINKER=wl.exe
 export CONFIG_SHELL=$SH SHELL=$SH PATH_SEPARATOR=';' ac_executable_extensions='.exe'

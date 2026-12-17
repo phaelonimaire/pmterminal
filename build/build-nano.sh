@@ -44,6 +44,13 @@ export LDFLAGS="-Zhigh-mem -Zargs-wild -Zargs-resp -lcx"
 export NCURSESW_CFLAGS="-I/@unixroot/usr/include"
 export NCURSESW_LIBS="/@unixroot/usr/lib/ncursesw_dll.a /@unixroot/usr/lib/tinfo_dll.a"
 
+# The same staleness bites configure itself: automake's depfiles step runs make,
+# which then tries aclocal-1.16 and configure exits 2. Touch the generated
+# inputs newest before configuring too.
+touch aclocal.m4
+touch configure config.h.in
+find . -name 'Makefile.in' -exec touch {} +
+
 echo "===== CONFIGURE ====="
 "$CONFIG_SHELL" ./configure --host=i686-pc-os2-emx \
             --disable-nls --disable-libmagic \
