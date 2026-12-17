@@ -1,17 +1,23 @@
 /* vminvtime -- do non-canonical reads follow VMIN and VTIME?
- * (review round 1: Correctness 8)
+ * (review round 1: Correctness 8; new-parts round 1: Evidence 2)
  *
  * Raw mode, ECHO off. A feeder child types bytes into the master on a
  * schedule (times from QSV_MS_COUNT); at 3000 ms it always types a rescue
  * byte "R", so a read that wrongly blocks ends instead of hanging the test.
  *   A  VMIN=0 VTIME=0, nothing typed       -> 0 at once (a poll)
  *   B  VMIN=0 VTIME=5, nothing typed       -> 0 after ~500 ms
- *   C  VMIN=0 VTIME=10, "x" at 200 ms      -> "x" at ~200 ms
+ *   C  VMIN=0 VTIME=3, "x" at 600 ms       -> 0 after ~300 ms (a late byte
+ *                                             does not extend the timer)
  *   D  VMIN=3 VTIME=0, "ab" at 100, "c" at 600 -> "abc", not before 600 ms
  *   E  VMIN=5 VTIME=3, "ab" at 100, then nothing
  *                                          -> "ab" ~300 ms after the last byte
+ *   F  VMIN=5 VTIME=3, "a" "b" "c" "d" at 100/300/500/700, then nothing
+ *                                          -> "abcd" ~300 ms after "d": the
+ *                                             inter-byte timer restarts on
+ *                                             each byte (a timer from the
+ *                                             first byte would end at ~400)
  * Before the fix VMIN/VTIME were ignored: A and B blocked until the rescue
- * byte, D returned "ab", E returned at once.
+ * byte, C returned "x" at 600 ms, D returned "ab", E and F returned at once.
  *
  * The feeder is killed and reaped after every case; reads are bounded by
  * the rescue byte.
@@ -96,9 +102,10 @@ static void run(int m, int s, const char *name, int vmin, int vtime,
 
 int main(void)
 {
-    static const struct step c[] = { { 200, "x" } };
+    static const struct step c[] = { { 600, "x" } };
     static const struct step d[] = { { 100, "ab" }, { 600, "c" } };
     static const struct step e[] = { { 100, "ab" } };
+    static const struct step f[] = { { 100, "a" }, { 300, "b" }, { 500, "c" }, { 700, "d" } };
     int m, s;
 
     setvbuf(stdout, NULL, _IONBF, 0);       /* forked children must not repeat it */
@@ -106,9 +113,10 @@ int main(void)
     atexit(reap);
     run(m, s, "A VMIN=0 VTIME=0, nothing",     0, 0,  NULL, 0, "",    0,   100);
     run(m, s, "B VMIN=0 VTIME=5, nothing",     0, 5,  NULL, 0, "",    480, 700);
-    run(m, s, "C VMIN=0 VTIME=10, x at 200",   0, 10, c,    1, "x",   100, 500);
+    run(m, s, "C VMIN=0 VTIME=3, x at 600",    0, 3,  c,    1, "",    280, 500);
     run(m, s, "D VMIN=3 VTIME=0, ab, c at 600", 3, 0, d,    2, "abc", 450, 1000);
     run(m, s, "E VMIN=5 VTIME=3, ab at 100",   5, 3,  e,    1, "ab",  330, 800);
+    run(m, s, "F VMIN=5 VTIME=3, a..d 100..700", 5, 3, f,   4, "abcd", 930, 1300);
     printf("RESULT: %s\n", fails ? "FAIL (VMIN/VTIME not honoured)" : "PASS");
     close(m); close(s);
     return fails != 0;

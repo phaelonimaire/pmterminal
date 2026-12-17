@@ -57,8 +57,8 @@ characters of burst input.
 | `vdisable` | is a control character set to `_POSIX_VDISABLE` off? | a typed 0xFF raises no SIGINT and is read as data; control: ^C does signal |
 | `getpassredir` | with stdin redirected and stdout on the pty, is a `getpass()` password echoed? | `getpass` returns it (the child reports a transform), it is not echoed, echo is back on after |
 | `seltimeout` | does `select()` on a pty keep its timeout? | 200/500/1000 ms, measured with `QSV_MS_COUNT`, never early and at most 100 ms late |
-| `vminvtime` | do raw reads follow `VMIN`/`VTIME`? | five cases (poll, timed read, minimum count, inter-byte timer) return what and when termios says |
-| `ownerdied` | after a process dies holding the pty's mutex, is the pty locked again? | a new mutex exists and makes another writer wait; the data arrives intact |
+| `vminvtime` | do raw reads follow `VMIN`/`VTIME`? | six cases (poll, timed read, a late byte not extending the timer, minimum count, inter-byte timer, inter-byte timer restarted by each byte) return what and when termios says |
+| `ownerdied` | after a process dies holding the pty's mutex, is the pty locked again? | a new mutex exists and makes another writer wait, also for a second process still on the old mutex; dup/open/fork work before anyone recovers; two threads on one fd move it one generation; after a second death a writer waits for the next mutex; the data arrives intact |
 | `fkpty` | does `forkpty()` give the child a terminal on 0/1/2, as its foreground group? | the child reports tty, leader and foreground, and prints `n*3+1` for a typed `n` |
 | `ptyleak` | are a pty's named objects gone after every close, and does `openpty()` survive a name still in use? | nothing left behind on three close paths; 4500 opens with one pty held all succeed |
 
