@@ -70,6 +70,20 @@ typedef int (*PFN_OPENPTS)(const char *, int);
 static volatile pid_t g_child = -1;
 static void on_winch(int sig) { (void)sig; if (g_child > 0) kill(g_child, SIGWINCH); }
 
+/* Put the shell's settings back -- unless the program changed the terminal
+ * after we made it raw, in which case what is there now is the program's and
+ * it has already restored (or will restore) its own. */
+static void host_restore(const struct termios *saved, const struct termios *raw)
+{
+    struct termios now;
+    if (tcgetattr(0, &now) == 0
+        && (now.c_lflag != raw->c_lflag || now.c_iflag != raw->c_iflag)) {
+        L("raw off: terminal changed by the program, left alone\n");
+        return;
+    }
+    tcsetattr(0, TCSANOW, saved);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE hm; PFN_OPENPTS openpts_ = 0; char err[64], nm[80];
@@ -128,23 +142,35 @@ int main(int argc, char **argv)
     for (;;) {
         int st; USHORT want;
         want = blk ? blk[2] : 0;
+        /* israw: 0 = cooked, 1 = we made it raw, 2 = a program asked for raw
+         * keys but had already set the terminal up itself (a curses program
+         * such as nano also calls Kbd* and so reaches vhsub). In case 2 the
+         * terminal is the program's: we neither change nor restore it, or we
+         * would put the program's raw settings back over its own restore. */
         if (want && !israw) {
-            tcgetattr(0, &saved); raw = saved;
-            raw.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN);
-            raw.c_iflag &= ~(ICRNL | INLCR | IGNCR | IXON);
-            raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
-            tcsetattr(0, TCSANOW, &raw); israw = 1;
-            if (blk) blk[8] = 1;
-            L("raw on (%u)\n", want);
+            tcgetattr(0, &saved);
+            if (!(saved.c_lflag & ICANON)) {
+                israw = 2;
+                L("raw on (%u): already non-canonical, left alone\n", want);
+            } else {
+                raw = saved;
+                raw.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN);
+                raw.c_iflag &= ~(ICRNL | INLCR | IGNCR | IXON);
+                raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
+                tcsetattr(0, TCSANOW, &raw); israw = 1;
+                if (blk) blk[8] = 1;
+                L("raw on (%u)\n", want);
+            }
         } else if (!want && israw) {
-            tcsetattr(0, TCSANOW, &saved); israw = 0;
+            if (israw == 1) host_restore(&saved, &raw);
+            israw = 0;
             if (blk) blk[8] = 0;
             L("raw off\n");
         }
         if (waitpid(child, &st, WNOHANG) == child) { L("child exit %d\n", st); break; }
         usleep(30000);
     }
-    if (israw) tcsetattr(0, TCSANOW, &saved);
+    if (israw == 1) host_restore(&saved, &raw);
     L("KbdDeRegister %u VioDeRegister %u\n", KbdDeRegister(), VioDeRegister());
     if (blk) blk[4] = 2;                /* last: the terminal may close at once */
     return 0;
