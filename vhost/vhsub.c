@@ -31,7 +31,7 @@
 /* ---------------------------------------------------------------- frames -- */
 #pragma pack(2)
 typedef struct {                  /* the VIO router's frame (measured)          */
-    USHORT es_reg, ds_reg;        /* pushed by vhentry.asm                      */
+    USHORT es_reg, ds_reg;        /* pushed by the entry code (vhentry.asm)     */
     ULONG  ret_router;            /* far return into the router                 */
     USHORT caller_ds, near_addr, index;
     ULONG  caller_ret;            /* far return into the application            */
@@ -62,7 +62,7 @@ enum { I_GETCURPOS = 3, I_GETCURTYPE, I_GETMODE, I_SETCURPOS, I_SETCURTYPE,
 
 /* --------------------------------------------------------------- tracing -- */
 static int  g_trace = -1;
-static char g_tname[32];
+static char g_tname[300];
 
 static int fmt_u(char *b, ULONG v)
 {
@@ -88,9 +88,14 @@ static void trace(const char *s, int n)
 {
     HFILE h; ULONG a, w, pos;
     if (g_trace < 0) {
-        PSZ v = 0; int i = 0, k;
+        PSZ v = 0, t = 0; int i = 0, k;
         g_trace = DosScanEnv((PSZ)"PMTVIO_LOG", &v) == 0;
-        for (k = 0; "C:\\VH"[k]; k++) g_tname[i++] = "C:\\VH"[k];
+        /* vh<pid>.log in %TMP%, else in the current directory */
+        if (DosScanEnv((PSZ)"TMP", &t) == 0 && t && *t) {
+            for (k = 0; t[k] && i < 280; k++) g_tname[i++] = t[k];
+            if (g_tname[i-1] != '\\' && g_tname[i-1] != '/') g_tname[i++] = '\\';
+        }
+        g_tname[i++] = 'V'; g_tname[i++] = 'H';
         i += fmt_u(g_tname + i, my_pid());
         g_tname[i++] = '.'; g_tname[i++] = 'L'; g_tname[i++] = 'O'; g_tname[i++] = 'G'; g_tname[i] = 0;
     }
