@@ -46,6 +46,7 @@ Feature list: [docs/SPEC.md](docs/SPEC.md).
 - In `less`, `G` on a file with CRLF line endings shows `...skipping...` and an empty screen.
 - nano's mouse mode (`nano -m`) ignores clicks, although the terminal sends them.
 - Shift+Tab sends nothing.
+- Ctrl+C at ssh's password prompt does not abort ssh; it becomes part of the password.
 - With `cmd.exe` as the shell, each command line appears twice.
 - Under VirtualBox's mouse driver the wheel is recognised by timing (see
   [docs/WHEEL.md](docs/WHEEL.md)). If a tool of yours injects arrow keys and they turn into
