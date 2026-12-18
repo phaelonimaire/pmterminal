@@ -1,0 +1,106 @@
+From 95cc815aa6a7e1f31968ae083782060b1d75c924 Mon Sep 17 00:00:00 2001
+From: phaelonimaire <phaelonimaire@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:25:14 -0500
+Subject: [PATCH] OS/2: clientloop: read a tty that is not the console keyboard
+ with select()
+
+The OS/2 wait loop takes every fd for which isatty() is true out of the
+select() set and treats it as readable only when KbdPeek() reports a key.
+That is right for the console of a VIO window, but not for a tty that
+kLIBC emulates, such as a pseudo-terminal: its OS/2 handle is a
+placeholder opened on NUL, KbdPeek() never sees what is typed into it,
+and the fd is never read. Inside a terminal emulator that runs its shell
+on a kLIBC pty, ssh logs in and then ignores every key.
+
+Use KbdPeek() only when the fd's OS/2 handle is a character device with
+the console-input attribute (bit 0 of the device attribute word that
+DosQueryHType() returns, DEV_CIN in the DDK's devhdr.h), which is what
+the console handles of a VIO window report (0x8083). Poll any other tty
+with a zero-timeout select() on that fd alone. Each select() call still
+sees a single handle type, since kLIBC's select() rejects a set that
+mixes a tty with sockets (EINVAL).
+---
+ clientloop.c | 43 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/clientloop.c b/clientloop.c
+index 97af323..b2e926f 100644
+--- a/clientloop.c
++++ b/clientloop.c
+@@ -61,6 +61,8 @@
+ 
+ #ifdef __OS2__
+ #define INCL_KBD
++#define INCL_DOSFILEMGR
++#define INCL_DOSERRORS
+ #include <os2.h>
+ #endif
+ 
+@@ -498,6 +500,27 @@ server_alive_check(struct ssh *ssh)
+ 	schedule_server_alive_check();
+ }
+ 
++#ifdef __OS2__
++/*
++ * KbdPeek() only sees input that reaches us through the OS/2 keyboard, i.e.
++ * when fd is an OS/2 device handle whose driver has the console-input
++ * attribute (bit 0 of the device attribute word, DEV_CIN in the DDK's
++ * devhdr.h), as the console handles of a VIO window do. A tty that kLIBC
++ * emulates, such as a pseudo-terminal, is not that: its OS/2 handle is a
++ * placeholder opened on NUL, so KbdPeek() never reports its input and it has
++ * to be polled with select() instead.
++ */
++static int
++os2_is_console_kbd(int fd)
++{
++	ULONG type, attr;
++
++	if (DosQueryHType((HFILE)fd, &type, &attr) != NO_ERROR)
++		return 0;
++	return (type & 0xff) == HANDTYPE_DEVICE && (attr & 0x0001) != 0;
++}
++#endif
++
+ /*
+  * Waits until the client can do something (some data becomes available on
+  * one of the file descriptors).
+@@ -561,6 +584,7 @@ client_wait_until_can_do_something(struct ssh *ssh,
+ 	memset(readset_sav, 0, *nallocp);
+ 	memset(writeset_sav, 0, *nallocp);
+ 	int readfd = -1;
++	int readfd_kbd = 0;
+ 	int writefd = -1;
+ 	int i;
+ 	for (i = 0; i <= *maxfdp; i++) {
+@@ -579,10 +603,27 @@ client_wait_until_can_do_something(struct ssh *ssh,
+ 		}
+ 	}
+ 
++	// the console keyboard is polled with KbdPeek, any other tty (e.g. a pty)
++	// with a select() on that fd alone, as kLIBC's select() refuses to mix it
++	// with sockets
++	if (readfd >= 0)
++		readfd_kbd = os2_is_console_kbd(readfd);
++
+ 	while(1) {
+ 		// is there any keyboad input ready?
+-		if (readfd >= 0 && (KbdPeek(&ki, 0) == 0
++		if (readfd >= 0 && !readfd_kbd) {
++			struct timeval tv0 = { 0, 0 };
++			memset(*readsetp, 0, *nallocp);
++			FD_SET(readfd, *readsetp);
++			ret = select(readfd + 1, *readsetp, NULL, NULL, &tv0);
++			if (ret < 0)
++				break;
++		} else if (readfd >= 0 && (KbdPeek(&ki, 0) == 0
+ 			&& (ki.fbStatus & KBDTRF_FINAL_CHAR_IN))) {
++			ret = 1;
++		} else
++			ret = 0;
++		if (ret > 0) {
+ 			memset(*readsetp, 0, *nallocp);
+ 			FD_SET(readfd, *readsetp);
+ 			ret = 1;
+-- 
+2.43.0
+
