@@ -12,7 +12,7 @@ does, bash line editing, job control, Ctrl+C to a whole pipeline, window resizin
 full-screen **VIO** programs such as `tedit` run in the same window. The pty itself is the
 main deliverable; the terminal shows it working.
 
-Binary release: {RELEASE_URL}
+Binary release: https://github.com/phaelonimaire/pmterminal/releases/tag/v0.1-preview
 
 ## What works
 
