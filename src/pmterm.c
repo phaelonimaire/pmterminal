@@ -2961,7 +2961,7 @@ static void view_about(TermView *v)
                   (PSZ)"pmterminal\n\n"
                        "A native OS/2 Presentation Manager terminal, hosting programs\n"
                        "over a real pseudo-terminal implemented in kLIBC / LIBC Next.\n\n"
-                       "VT engine: libvterm 0.3.3 (MIT).",
+                       "VT engine: libvterm (neovim/libvterm 934bc2f, MIT).",
                   (PSZ)"About", 0, MB_OK | MB_INFORMATION);
 }
 
