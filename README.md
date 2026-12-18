@@ -100,9 +100,18 @@ On OS/2, with gcc and wlink from the netlabs repository:
 
 1. Build LIBC Next with the pty series in `patches/libc/` (see its README: base
    `bitwiseworks/libc` `a505565`, `git am --keep-cr`), and install it as the system libc.
-2. Fetch libvterm 0.3.3 into `third_party/libvterm` and apply
+2. Check out libvterm at neovim/libvterm commit `934bc2f`
+   (`934bc2fbf21800ac3458a499df8820ca5fb45fd3`, the tree the released `pmterm.exe` was built
+   from; its Makefile still says 0.3.3, but `pmterm.c` uses `sb_pushline4`, which the 0.3.3
+   tarball lacks) into `third_party/libvterm`, and apply
    `patches/libvterm-decset-47-altscreen.patch` (adds `DECSET 47`, the alternate screen
-   older xterm terminfo entries use).
+   older xterm terminfo entries use):
+
+   ```sh
+   git clone https://github.com/neovim/libvterm third_party/libvterm
+   git -C third_party/libvterm checkout 934bc2fbf21800ac3458a499df8820ca5fb45fd3
+   (cd third_party/libvterm && patch -p1 < ../../patches/libvterm-decset-47-altscreen.patch)
+   ```
 3. `LIBC_BT=<libc build tree>/src/emx sh build/build.sh` writes `out/pmterm.exe` and
    `out/ptyhost.exe`.
 4. `WATCOM=<OpenWatcom 1.9> sh vhost/build.sh` (on a Linux host) writes `vhost/vhsub.dll`.
@@ -126,7 +135,7 @@ pmterminal's own code (`src/`, `vhost/`, `build/`, `tests/`, `docs/`) is under t
 
 | component | used as | licence |
 |---|---|---|
-| libvterm 0.3.3 (Paul Evans) | statically linked into `pmterm.exe` | MIT |
+| libvterm (Paul Evans), neovim/libvterm commit `934bc2f` | statically linked into `pmterm.exe` | MIT |
 | kLIBC / LIBC Next (bitwiseworks; Knut St. Osmundsen and contributors) | `libcn0.dll`, with `patches/libc/` | LGPL-2+ for most of the library (some files GPL-2+ or BSD; each file states its own); the new pty files are LGPL-2+ |
 | GNU readline 8.0, OS/2 port by bitwiseworks | `readln8.dll`, `histor8.dll`, with `patches/readline-os2-pty-input.patch` | GPLv3 |
 | ncurses 6.4, OS/2 port by bitwiseworks | `tinfo6.dll`, with `patches/ncurses-os2-lib_twait-select-pty.patch` | MIT-X11 |

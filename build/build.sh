@@ -10,14 +10,29 @@
 # Needs: gcc + binutils + wlink (netlabs RPMs), a resource compiler (OpenWatcom wrc,
 # or the IBM Toolkit rc.exe), and LIBC_BT pointing at a built LIBC Next tree that
 # carries the pty patches -- stock libc has no openpty, so the link fails without it.
-# libvterm 0.3.3 is fetched into third_party/libvterm (see README) and patched with
-# patches/libvterm-decset-47-altscreen.patch.
+# libvterm is neovim/libvterm commit 934bc2f, checked out into third_party/libvterm
+# (see README) and patched with patches/libvterm-decset-47-altscreen.patch. This
+# script does not fetch it; it stops if the tree is missing and checks the commit
+# when the tree is a git checkout.
 set -u
 : "${LIBC_BT:?set LIBC_BT to the patched libc build tree's src/emx directory}"
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 VT=$TOP/third_party/libvterm
 OUT=${OUT:-$TOP/out}
 mkdir -p "$OUT"
+VT_COMMIT=934bc2fbf21800ac3458a499df8820ca5fb45fd3
+[ -f "$VT/include/vterm.h" ] || {
+    echo "!! no libvterm in $VT: git clone https://github.com/neovim/libvterm third_party/libvterm,"
+    echo "   check out $VT_COMMIT and apply patches/libvterm-decset-47-altscreen.patch (see README)"
+    exit 1; }
+if [ -d "$VT/.git" ] && command -v git >/dev/null 2>&1; then
+    head=$(git -C "$VT" rev-parse HEAD 2>/dev/null)
+    [ "$head" = "$VT_COMMIT" ] || {
+        echo "!! $VT is at ${head:-?}, not $VT_COMMIT (the libvterm pmterm.exe is built from)"
+        echo "   git -C third_party/libvterm checkout $VT_COMMIT, then apply the patch"; exit 1; }
+else
+    echo "note: cannot check that $VT is libvterm $VT_COMMIT (not a git checkout, or no git)"
+fi
 export EMXOMFLD_TYPE=WLINK EMXOMFLD_LINKER=wl.exe
 export C_INCLUDE_PATH="$LIBC_BT/include;$LIBC_BT/src/include"
 export LIBRARY_PATH="$LIBC_BT/out/opt/omf;$LIBC_BT/out/opt/omf/tcpipv4"
