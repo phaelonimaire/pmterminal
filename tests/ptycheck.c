@@ -32,6 +32,10 @@ static void killtree(int pid)
     for (i = 0; i < 20 && waitpid(pid, &st, WNOHANG) == 0; i++) DosSleep(50);
 }
 
+/* Every verdict goes through pf(), so the exit status is nonzero on any FAIL. */
+static int nfail;
+static const char *pf(int ok) { if (!ok) nfail++; return ok ? "PASS" : "FAIL"; }
+
 static int drain(int fd, char *out, int cap, int ms)
 {
     int got = 0;
@@ -65,7 +69,7 @@ int main(void)
     write(m, "6*7\n", 4);
     n = drain(m, buf, sizeof buf, 1500);
     printf("TEST1 echo: %d bytes <%s>  %s\n", n, buf,
-           (n > 0 && strstr(buf, "6*7")) ? "PASS" : "FAIL");
+           pf(n > 0 && strstr(buf, "6*7") != NULL));
 
     /* TEST 2 -- does a CHILD reading the slave actually receive it? `cat` reads
      * the slave and writes it back, so the master sees the text a second time
@@ -84,7 +88,7 @@ int main(void)
             int count = 0; char *p = buf;
             while ((p = strstr(p, "8*9=72")) != NULL) { count++; p += 6; }
             printf("TEST2 cat: %d bytes, payload seen %d time(s)  %s\n",
-                   n, count, count >= 2 ? "PASS" : "FAIL");
+                   n, count, pf(count >= 2));
         }
         killtree(pid);
     }
@@ -101,7 +105,7 @@ int main(void)
             char nm[64], b[2048], *p;
             struct winsize w2;
             memset(&w2, 0, sizeof w2); w2.ws_col = 80; w2.ws_row = 25;
-            if (openpty(&mm, &ss, nm, NULL, &w2) != 0) { puts("TEST3 openpty FAILED"); break; }
+            if (openpty(&mm, &ss, nm, NULL, &w2) != 0) { puts("TEST3 openpty FAILED"); nfail++; break; }
             fcntl(mm, F_SETFD, FD_CLOEXEC);
             putenv("PS1=bc$ "); putenv("TERM=ansi");
             putenv("HOME=/@unixroot/root"); putenv("PATH=/@unixroot/usr/bin;C:/os2");
@@ -111,13 +115,13 @@ int main(void)
                 ? spawnl(P_NOWAIT, "/@unixroot/usr/bin/bash.exe", "bash", "-i", (char *)0)
                 : spawnl(P_NOWAIT, "/@unixroot/usr/bin/bash.exe", "bash", "--noediting", "-i", (char *)0);
             dup2(o0, 0); dup2(o1, 1); dup2(o2, 2); close(o0); close(o1); close(o2); close(ss);
-            if (pid < 0) { printf("TEST3 %s: spawn FAILED\n", mode[k]); close(mm); continue; }
+            if (pid < 0) { printf("TEST3 %s: spawn FAILED\n", mode[k]); nfail++; close(mm); continue; }
             DosSleep(2000);
             write(mm, "echo $((6*7))\n", 14);
             n = drain(mm, b, sizeof b, 4000);
             p = b; while ((p = strstr(p, "42")) != NULL) { count++; p += 2; }
             printf("TEST3 bash %-16s: %4d bytes, \"42\" seen %d time(s)  %s\n",
-                   mode[k], n, count, count >= 1 ? "PASS" : "FAIL");
+                   mode[k], n, count, pf(count >= 1));
             killtree(pid);
             close(mm);
         }
@@ -166,7 +170,7 @@ int main(void)
                     printf("%s", b[k] == 27 ? "<ESC>" : b[k] == '\r' ? "<CR>"
                                  : b[k] == '\n' ? "<LF>" : (char[]){b[k], 0});
                 printf(">  %s\n", getenv("PTYCHECK_BURST")
-                                    ? (strstr(b, "42") ? "PASS" : "FAIL")
+                                    ? pf(strstr(b, "42") != NULL)
                                     : "(not run -- set PTYCHECK_BURST=1)");
                 /* TEST 5 -- the SAME command typed one character at a time,
                  * which is what the terminal actually does: os2term writes each
@@ -202,14 +206,15 @@ int main(void)
                     for (k = 0; k < n; k++)
                         printf("%s", b[k] == 27 ? "<ESC>" : b[k] == '\r' ? "<CR>"
                                      : b[k] == '\n' ? "<LF>" : (char[]){b[k], 0});
-                    printf(">  %s\n", strstr(b, "56") ? "PASS" : "FAIL");
+                    printf(">  %s\n", pf(strstr(b, "56") != NULL));
                 }
                 killtree(pid);
-            } else puts("TEST4 spawn FAILED");
+            } else { puts("TEST4 spawn FAILED"); nfail++; }
             close(mm);
-        }
+        } else { puts("TEST4 openpty FAILED"); nfail++; }
     }
 
     close(m); close(s);
-    return 0;
+    printf("RESULT: %s (%d failed)\n", nfail ? "FAIL" : "PASS", nfail);
+    return nfail != 0;
 }

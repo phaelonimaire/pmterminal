@@ -7,8 +7,14 @@ the programs that run on it. None of them needs the terminal window.
 nothing. Every test here passes only on output the program under test had to compute
 (arithmetic on a random number, a transform of a nonce, a count only `wc` produces), and
 several carry a positive control so that "nothing happened" cannot be mistaken for a pass.
-Every read is behind a bounded `select()`, and child processes are ended (with their whole
-process tree) on every exit path.
+Every read is behind a bounded `select()`, and child processes are ended on every exit path,
+including a failed step, a timeout and SIGINT/SIGTERM/SIGHUP/SIGPIPE to the test.
+`DosKillProcess` on the child's tree is not enough for an interactive `bash`: kLIBC delivers it
+as `SIGTERM`, which `bash -i` ignores. The tests that start `bash -i` (`bashcmd`, `nativexit`,
+`lesstest`) therefore also send it `SIGKILL`, which kLIBC queues to a LIBC process as a signal
+it can neither catch nor ignore, wait for it, and exit with status 3 if it is still running.
+They need no external kill tool. A test that is itself killed with no chance to clean up
+(an external hard kill) cannot end its child.
 
 ## Building
 
@@ -37,7 +43,7 @@ characters of burst input.
 
 | test | asks | passes when |
 |---|---|---|
-| `ptycheck` | does the pty work at all, without and with a shell? | line-discipline echo; `cat` on the slave returns the payload; bash computes a product (with and without readline) |
+| `ptycheck` | does the pty work at all, without and with a shell? | line-discipline echo; `cat` on the slave returns the payload; bash computes a product (with and without readline). Prints `RESULT:` and exits nonzero if any line says FAIL |
 | `bashcmd` | does an interactive bash on a pty read and run a command? | bash prints `R<a*b>X` for random a, b (`PT_CMD=...` runs any command and only prints) |
 | `echotest` | does the line discipline honour `ECHO`, via `TCSANOW` and `TCSAFLUSH`? | with ECHO off nothing comes back; positive control with ECHO on |
 | `canontest` | canonical-mode EOF and the hand-over of a half-typed line when `ICANON` is turned off | `read()` return values on the slave: 0 for Ctrl-D on an empty line, the pending line delivered once |
@@ -45,7 +51,7 @@ characters of burst input.
 | `ttytest` + `ttychild` | does a program **exec'd** with the slave on 0/1/2 reach the same tty through `/dev/tty`, and does clearing ECHO there take effect? | no echo after the child clears it; positive control first |
 | `sshecho` | drives the real `ssh.exe` through a pty, types a wrong password | ssh reads and rejects it, nothing is echoed, echo is back on afterwards |
 | `nativexit` | after a native (non-LIBC) program such as `cmd.exe /c exit` ends, does bash carry on by itself? | `M42` arrives with no further input, and the next command keeps its first keystroke |
-| `lesstest` | does `less` take keys on a pty, from a file and from a pipe? | `G` reaches line 300, Down scrolls, `q` returns to bash, which computes `L27` |
+| `lesstest` | does `less` take keys on a pty, from a file and from a pipe? | Down, pressed three times as pmterminal sends it (one key per write, `ESC O B` once `less` has set application cursor keys), brings lines 25, 26, 27 in, one per key; `G` reaches line 300; `q` returns to bash, which computes `L27` |
 | `posixpt` | `posix_openpt` → `grantpt` → `unlockpt` → `open(ptsname())`, and the error cases | data both ways with a transform; EIO for a locked slave, EINVAL/EBADF/ENOENT where POSIX says; `ALL PASS` |
 | `pipetest [N]` | do shell pipelines work on a pty? | every `seq 1 300 \| tr -d x \| wc -l` counts 300 |
 | `pipetest -r [N]` | does a builtin redirect (`echo x > file`) leave stdout intact for the next command? | every external `printf` after it prints its result |
@@ -64,8 +70,13 @@ characters of burst input.
 
 Run `lesstest` as `LT97_LF=1 ./lesstest.exe`: without it the test file has CRLF line ends and its
 `G` step meets the known `...skipping...` problem (see the top-level README, *Known problems*).
-`lesstest` needs a `less` built with `patches/less-pty-keys.patch`; stock `less` fails its
-Down step. `sshecho` needs OpenSSH installed and an ssh server to connect to.
+`lesstest` tests the first `less.exe` on your `PATH` and prints which one that is; to test another
+build, put its directory first (`PATH="<dir>;$PATH" LT97_LF=1 ./lesstest.exe`). A `less` built
+with `patches/less-pty-keys.patch` passes; stock `less` 668 fails both Down steps (its OS/2 build
+expects arrow keys as the console's `0xE0` codes). `ptycheck` has an opt-in burst-write test,
+`PTYCHECK_BURST=1`; with it, TEST5 currently fails (the line bash runs after the burst has lost
+its first character: `bash: cho: command not found`), so `ptycheck` exits 1.
+`sshecho` needs OpenSSH installed and an ssh server to connect to.
 
 ## Two traps worth knowing before writing another test
 

@@ -23,17 +23,38 @@
 #include <sys/select.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 static int gPid = -1, gM = -1;
 static char acc[65536]; static int accn;
 
+/* End the child for good, on every exit path (normal end, failure, timeout,
+ * atexit, and SIGINT/SIGTERM/SIGHUP/SIGPIPE/SIGBREAK to the harness).
+ * DosKillProcess(DKP_PROCESSTREE) ends what bash started (less, cat, cmd.exe):
+ * kLIBC delivers it as SIGTERM, which they obey. An INTERACTIVE bash ignores
+ * SIGTERM and survived that alone, so bash itself also gets SIGKILL, which
+ * kLIBC queues to a LIBC process as a signal it cannot catch or ignore. Then
+ * wait (bounded) and say so if it is still there. */
+static int gLeft;
 static void reap(void)
 {
-    int st;
+    int st, i;
     if (gPid <= 0) return;
-    DosKillProcess(DKP_PROCESSTREE, (PID)gPid);   /* the child and all it started */
-    { int i; for (i = 0; i < 20 && waitpid(gPid, &st, WNOHANG) == 0; i++) DosSleep(50); }
+    DosKillProcess(DKP_PROCESSTREE, (PID)gPid);
+    kill(gPid, SIGKILL);
+    for (i = 0; i < 40 && waitpid(gPid, &st, WNOHANG) == 0; i++) DosSleep(50);
+    if (i == 40) {
+        fprintf(stderr, "WARNING: child pid %d still running after SIGKILL\n", gPid);
+        gLeft = 1;
+    }
     gPid = -1;
+}
+static void onsig(int sig) { reap(); _exit(128 + sig); }
+static void guard(void)
+{
+    atexit(reap);
+    signal(SIGINT, onsig); signal(SIGTERM, onsig); signal(SIGHUP, onsig);
+    signal(SIGPIPE, onsig); signal(SIGBREAK, onsig);
 }
 
 /* Read until `want` appears in output received after `from`, or ms elapse.
@@ -80,10 +101,15 @@ int main(void)
     putenv("HOME=/@unixroot/root"); putenv("PATH=/@unixroot/usr/bin;C:/os2;C:/mptn/bin;C:/tcpip/bin");
     if (openpty(&gM, &s, NULL, NULL, &ws) != 0) { puts("openpty fail"); return 2; }
     fcntl(gM, F_SETFD, FD_CLOEXEC);
-    o0 = dup(0); o1 = dup(1); o2 = dup(2); dup2(s, 0); dup2(s, 1); dup2(s, 2);
+    o0 = dup(0); o1 = dup(1); o2 = dup(2);
+    /* the saved handles must not reach the child: a child holding the
+     * harness's stdout keeps a reader of it (`| grep`) waiting */
+    fcntl(o0, F_SETFD, FD_CLOEXEC); fcntl(o1, F_SETFD, FD_CLOEXEC); fcntl(o2, F_SETFD, FD_CLOEXEC);
+    dup2(s, 0); dup2(s, 1); dup2(s, 2);
     gPid = spawnl(P_NOWAIT, "/@unixroot/usr/bin/bash.exe", "bash", "--norc", "-i", (char*)0);
     dup2(o0, 0); dup2(o1, 1); dup2(o2, 2); close(o0); close(o1); close(o2); close(s);
     if (gPid < 0) { puts("spawn failed"); return 2; }
+    guard();
     if (await("nx$ ", 0, 8000) < 0) { puts("no prompt"); reap(); return 2; }
 
     step("control: kLIBC child",       "sleep 1; echo S$((2*3))\r",          "S6");
@@ -94,5 +120,5 @@ int main(void)
 
     reap();
     printf("RESULT: %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
-    return fails != 0;
+    return gLeft ? 3 : fails != 0;
 }
