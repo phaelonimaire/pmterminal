@@ -1,21 +1,26 @@
 # pmterminal — a Presentation Manager terminal for OS/2, on a real pseudo-terminal
 
-**Status: preview. Not complete, and it has bugs.** It's published now rather than when it's
+**Status: a preview, and above all an example of what a real pseudo-terminal makes possible
+on OS/2.** It is not complete and it has bugs; it is published now rather than when it is
 perfect.
 
-pmterminal is a native PM terminal window. The shell inside it (bash, `cmd.exe`, `4os2`) runs
-on a **pseudo-terminal**, which OS/2 has never had. The pty is implemented inside kLIBC /
-LIBC Next (`patches/libc/`) and is offered upstream to bitwiseworks. Because the shell has a
-real tty, line editing, job control, Ctrl+C to the whole pipeline, window resizing
-(`SIGWINCH`) and ncurses full-screen programs all work — and full-screen **VIO** programs
-such as `tedit` run in the same window.
+OS/2 has never had a pseudo-terminal (pty). This project implements one inside kLIBC /
+LIBC Next (`patches/libc/`, offered upstream to bitwiseworks), and pmterminal is the first
+program built on it: a native PM terminal window whose shell runs on a real tty. Because it
+does, bash line editing, job control, Ctrl+C to a whole pipeline, window resizing
+(`SIGWINCH`), ncurses full-screen programs and an interactive `ssh` session all work, and
+full-screen **VIO** programs such as `tedit` run in the same window. The pty itself is the
+main deliverable; the terminal shows it working.
 
 Binary release: {RELEASE_URL}
 
 ## What works
 
-- bash, `cmd.exe`, `4os2`, and the OS/2 and Unix command-line tools, on a real tty. When the
-  shell exits, the window closes.
+- bash and the OS/2 and Unix command-line tools, on a real tty. `cmd.exe` and `4os2` run as
+  the shell or from bash, without their line editors (see *Known problems*). When the shell
+  exits, the window closes.
+- `ssh` to another machine: an interactive session with full-screen programs and Ctrl+C,
+  using the patched OpenSSH client in the binary zip (`patches/openssh-os2-pty-input.patch`).
 - **Full-screen VIO programs** (`tedit`, File Commander/2, …) display and take keys in the
   same window, and the shell's screen comes back when they exit. See [docs/VIO.md](docs/VIO.md).
 - ncurses programs: GNU nano 9.2 and a patched `less` (both in the binary zip).
@@ -47,7 +52,15 @@ Feature list: [docs/SPEC.md](docs/SPEC.md).
 - nano's mouse mode (`nano -m`) ignores clicks, although the terminal sends them.
 - Shift+Tab sends nothing.
 - Ctrl+C at ssh's password prompt does not abort ssh; it becomes part of the password.
+- `cmd.exe` and `4os2` run commands, but without their own line editors: Up/Down do not
+  recall history (the pty echoes `^[[A`), and 4os2's Tab does not complete. Both programs
+  turn their editors on only when standard input is the OS/2 console, and on the pty it is
+  a pipe. bash is the recommended shell.
 - With `cmd.exe` as the shell, each command line appears twice.
+- `ssh` (the patched client in the binary zip): the remote side sees a 0x0 terminal size,
+  because the OS/2 port does not report the window size; for remote full-screen programs set
+  it with `stty rows N cols M`. `ssh -n` and ssh with piped input fail with
+  `select: Invalid argument`, as with the stock client.
 - Under VirtualBox's mouse driver the wheel is recognised by timing (see
   [docs/WHEEL.md](docs/WHEEL.md)). If a tool of yours injects arrow keys and they turn into
   scrolling, set `WheelFromKeys` to `0` (see *Settings*).
